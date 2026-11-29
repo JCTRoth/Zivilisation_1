@@ -1462,6 +1462,26 @@ export default class GameEngine {
     this.teamManager.reset();
     this.teamCoordinator.reset();
     this.nomadManager.reset();
+
+    // Reset every engine-level AI memory and transient simulation bookkeeping.
+    // A restart used to inherit caravan/naval/settler memories, doctrine
+    // caches, id counters and command high-water marks from the previous game.
+    this.aiManager.reset();
+    this.autoProduction.reset();
+    this.aiEconomicManager?.reset();
+    this.barbarianManager.reset();
+    this.roundManager.reset();
+    this.unitTurnQueue.reset();
+    this.goToManager.reset();
+    this.clearTickDeadlines();
+    this.sdiEngagements.clear();
+    this.lastAutoEndSummary = null;
+    this.autoEndCheckCounter = 0;
+    this.commandSeqs.clear();
+    this.idCounters.clear();
+    this.unitIdCounters.clear();
+    this.cityIdCounters.clear();
+    this.isPaused = false;
     
     // Set dev mode from settings
     this.devMode = settings.devMode || false;
@@ -8078,9 +8098,25 @@ const occupiedLandmasses = new Set(
     this.scoutMemory.clear();
     this.scoutMemory.setCurrentRound(0);
     this.diplomacyManager.reset();
+    this.teamManager.reset();
+    this.teamCoordinator.reset();
+    this.nomadManager.reset();
+    this.aiManager.reset();
     this.autoProduction?.reset?.();
+    this.aiEconomicManager?.reset();
     this.barbarianManager?.reset?.();
     this.roundManager?.reset?.();
+    this.unitTurnQueue.reset();
+    this.goToManager.reset();
+    this.clearTickDeadlines();
+    this.sdiEngagements.clear();
+    this.lastAutoEndSummary = null;
+    this.autoEndCheckCounter = 0;
+    this.commandSeqs.clear();
+    this.idCounters.clear();
+    this.unitIdCounters.clear();
+    this.cityIdCounters.clear();
+    this.isPaused = false;
     
     // Regenerate world
     await this.generateWorld();
