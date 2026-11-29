@@ -100,7 +100,7 @@ describe('Save/load', () => {
     expect(restoredCity.governor).toBe('commerce');
   });
 
-  it('keeps nothing of the nomads: no pitch, no riders on a loaded map', async () => {
+  it('restores the nomad tribe: pitch, riders and relationship survive', async () => {
     const engine = new GameEngine(null);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (engine as any).sleep = () => Promise.resolve();
@@ -115,6 +115,10 @@ describe('Save/load', () => {
     engine.nomadManager.processRound(4);
     const tentsBefore = engine.map!.tiles.filter((t) => t.nomadTent).length;
     const ridersBefore = engine.units.filter((u) => u.civilizationId === NOMAD_CIV_ID).length;
+    const visitsBefore = engine.nomadManager.visits;
+    const clanBefore = engine.nomadManager.currentClan?.id ?? null;
+    const stanceBefore = engine.nomadManager.currentStance;
+    const targetBefore = engine.nomadManager.currentTargetCivId;
     expect(tentsBefore, 'the camp pitched a tent').toBeGreaterThan(0);
     expect(ridersBefore, 'the riders are on the map').toBeGreaterThan(0);
 
@@ -124,9 +128,41 @@ describe('Save/load', () => {
     (loaded as any).sleep = () => Promise.resolve();
     expect(await loaded.loadGame()).toBe(true);
 
-    // The tribe's state is wiped by the load — so its leftovers must be too:
-    // a pitch with no tents, or riders nothing will ever move again, would
-    // sit on the map for the rest of the game.
+    // v6 restores the whole tribe, so the map footprint and the relationship
+    // memory must match exactly.
+    expect(loaded.map!.tiles.filter((t) => t.nomadTent), 'pitch restored').toHaveLength(tentsBefore);
+    expect(
+      loaded.units.filter((u) => u.civilizationId === NOMAD_CIV_ID),
+      'riders restored',
+    ).toHaveLength(ridersBefore);
+    expect(loaded.nomadManager.visits).toBe(visitsBefore);
+    expect(loaded.nomadManager.currentClan?.id ?? null).toBe(clanBefore);
+    expect(loaded.nomadManager.currentStance).toBe(stanceBefore);
+    expect(loaded.nomadManager.currentTargetCivId).toBe(targetBefore);
+  });
+
+  it('keeps the pre-v6 contract: an old save still wipes the tribe', async () => {
+    const engine = new GameEngine(null);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (engine as any).sleep = () => Promise.resolve();
+    await engine.initialize({
+      numberOfCivilizations: 2,
+      mapType: 'MANY_CITIES',
+      devMode: false,
+      startingGold: 100,
+    });
+    engine.nomadManager.processRound(4);
+    expect(engine.map!.tiles.some((t) => t.nomadTent)).toBe(true);
+
+    const parsed = JSON.parse(engine.getSaveJSON()!) as Record<string, unknown>;
+    parsed.version = 5;
+    delete parsed.nomads;
+    localStorage.setItem('civ1_savegame', JSON.stringify(parsed));
+    const loaded = new GameEngine(null);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (loaded as any).sleep = () => Promise.resolve();
+    expect(await loaded.loadGame()).toBe(true);
+
     expect(loaded.map!.tiles.filter((t) => t.nomadTent), 'no stray pitch').toHaveLength(0);
     expect(
       loaded.units.filter((u) => u.civilizationId === NOMAD_CIV_ID),

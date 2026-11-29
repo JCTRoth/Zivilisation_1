@@ -377,7 +377,10 @@ function App() {
       if (gameEngine) {
         const loaded = await gameEngine.loadGame(id);
         if (!loaded) {
-          showToast(t("campaigns.missing"), "error");
+          showToast(
+            gameEngine.getLastLoadError?.() ?? t("campaigns.missing"),
+            "error",
+          );
           return;
         }
         actions.updateMap(gameEngine.map);
@@ -396,13 +399,21 @@ function App() {
         setError("Could not read the saved campaign.");
         return;
       }
-      actions.startGame();
+      // Do not `startGame()` here: it forces `gamePhase: 'playing'`, which
+      // would resurrect a finished campaign. The engine has already synced the
+      // map/units/civs/result; only the "session is running" flag and the
+      // loaded phase remain.
       actions.updateGameState({
+        isGameStarted: true,
         mapGenerated: true,
         currentTurn: engine.currentTurn,
         currentYear: engine.currentYear,
+        activePlayer: engine.activePlayer,
         humanPlayerIds: engine.gameSettings?.humanPlayerIds ?? [0],
+        gamePhase: engine.isGameOver ? "completed" : "playing",
+        gameResult: engine.victoryManager?.getResult?.() ?? null,
       });
+      actions.setGamePaused?.(engine.isPaused);
       gameProgression.startSession(engine, engine.gameSettings);
       setGameEngine(engine);
       setShowGameSetup(false);
@@ -861,32 +872,36 @@ function App() {
       setActiveMenu(null);
       return;
     }
-    try {
-      // Get save JSON
-      let json: string | null = null;
-      if (typeof gameEngine.getSaveJSON === "function") {
-        json = gameEngine.getSaveJSON();
-      } else if (typeof gameEngine.saveGame === "function") {
-        gameEngine.saveGame();
-        json = getBrowserSaveStore().get(MANUAL_SAVE_SLOT);
-      }
+    setActiveMenu(null);
+    void (async () => {
+      const json = gameEngine.getSaveJSON();
       if (!json) {
-        showToast("Failed to generate save data", "error");
-        setActiveMenu(null);
+        showToast(
+          gameEngine.getLastSaveError?.() ?? "Failed to generate save data",
+          "error",
+        );
         return;
       }
-      // Keep a copy in the local campaign library so the game can be
-      // continued later — with or without a network.
-      getBrowserSaveStore().set(MANUAL_SAVE_SLOT, json);
-      // Trigger file download
+      // Trigger the file download first: even if the local library is full,
+      // the player still gets the file they asked for.
       const filename = saveFileName(gameState.currentTurn);
       downloadSaveFile(json, filename);
-      showToast(`Game saved to ${filename}`, "success");
-    } catch (e) {
-      console.error("[App] Save failed:", e);
-      showToast("Save failed: " + (e as Error).message, "error");
-    }
-    setActiveMenu(null);
+      try {
+        // Keep a copy in the local campaign library so the game can be
+        // continued later — with or without a network. This await is what
+        // makes a failed IndexedDB/localStorage write observable.
+        await getBrowserSaveStore().writeCampaign(MANUAL_SAVE_SLOT, json, {
+          kind: "manual",
+        });
+        showToast(`Game saved to ${filename}`, "success");
+      } catch (e) {
+        console.error("[App] Save failed:", e);
+        showToast(
+          `Saved ${filename}, but the local copy failed: ${(e as Error).message}`,
+          "error",
+        );
+      }
+    })();
   };
 
   // Load game from a user-selected JSON file
@@ -909,23 +924,43 @@ function App() {
           setActiveMenu(null);
           return;
         }
+        // Load the imported blob directly, BEFORE storing it. A file the
+        // engine rejects (duplicate ids, impossible map) never becomes a
+        // campaign in the library.
+        const success = await gameEngine.loadGameJSON(result.json);
+        if (!success) {
+          showToast(
+            gameEngine.getLastLoadError?.() ?? "Failed to load game state.",
+            "error",
+          );
+          setActiveMenu(null);
+          return;
+        }
         // The imported file joins the campaign library, so it is resumable
         // from the War Council as well as from the running game.
-        const store = getBrowserSaveStore();
-        await store.writeCampaign(MANUAL_SAVE_SLOT, result.json, { kind: "manual" });
-        const success = await gameEngine.loadGame(MANUAL_SAVE_SLOT);
-        if (success) {
-          // Force a full store sync
-          actions.updateMap(gameEngine.map);
-          actions.updateUnits(gameEngine.getAllUnits());
-          actions.updateCities(gameEngine.getAllCities());
-          actions.updateCivilizations(gameEngine.civilizations);
-          actions.updateTechnologies(gameEngine.technologies);
-          actions.updateVisibility();
-          showToast(`Game loaded from ${file.name}`, "success");
-        } else {
-          showToast("Failed to load game state.", "error");
+        let stored = true;
+        try {
+          await getBrowserSaveStore().writeCampaign(MANUAL_SAVE_SLOT, result.json, {
+            kind: "manual",
+          });
+        } catch (e) {
+          stored = false;
+          console.warn("[App] Imported save was loaded but not stored:", e);
         }
+        // Force a full store sync (the engine also syncs, but these actions
+        // keep the canvas and dependent selectors consistent).
+        actions.updateMap(gameEngine.map);
+        actions.updateUnits(gameEngine.getAllUnits());
+        actions.updateCities(gameEngine.getAllCities());
+        actions.updateCivilizations(gameEngine.civilizations);
+        actions.updateTechnologies(gameEngine.technologies);
+        actions.updateVisibility();
+        showToast(
+          stored
+            ? `Game loaded from ${file.name}`
+            : `Game loaded, but it could not be added to the library.`,
+          stored ? "success" : "warning",
+        );
       } catch (e) {
         console.error("[App] Load failed:", e);
         showToast("Failed to read save file: " + (e as Error).message, "error");
@@ -1443,20 +1478,46 @@ function App() {
             break;
           case "s":
             // Save game into the local campaign library (IndexedDB).
-            if (gameEngine && gameEngine.saveGame) {
-              const saved = gameEngine.saveGame(MANUAL_SAVE_SLOT);
-              showToast(
-                saved ? "Game saved locally." : "Save failed.",
-                saved ? "success" : "error",
-              );
+            // `set()` cannot report a failed write, so a deliberate save uses
+            // `writeCampaign()` and only then tells the player it succeeded.
+            if (gameEngine && gameEngine.getSaveJSON) {
+              void (async () => {
+                const json = gameEngine.getSaveJSON();
+                if (!json) {
+                  showToast(
+                    gameEngine.getLastSaveError?.() ?? "Save failed.",
+                    "error",
+                  );
+                  return;
+                }
+                try {
+                  await getBrowserSaveStore().writeCampaign(MANUAL_SAVE_SLOT, json, {
+                    kind: "manual",
+                  });
+                  showToast("Game saved locally.", "success");
+                } catch (e) {
+                  console.error("[App] Save failed:", e);
+                  showToast(
+                    "Save failed: " + (e as Error).message,
+                    "error",
+                  );
+                }
+              })();
             }
             break;
           case "l":
-            // Load game from the local campaign library.
+            // Load game from the local campaign library. The in-memory facade
+            // is empty until `hydrate()` has read IndexedDB, so a page reload
+            // used to make Ctrl+L claim there was no save.
             if (gameEngine && gameEngine.loadGame) {
-              void gameEngine.loadGame(MANUAL_SAVE_SLOT).then((loaded) => {
+              void (async () => {
+                await getBrowserSaveStore().hydrate();
+                const loaded = await gameEngine.loadGame(MANUAL_SAVE_SLOT);
                 if (!loaded) {
-                  showToast("No local save to load.", "warning");
+                  showToast(
+                    gameEngine.getLastLoadError?.() ?? "No local save to load.",
+                    "warning",
+                  );
                   return;
                 }
                 actions.updateMap(gameEngine.map);
@@ -1466,7 +1527,7 @@ function App() {
                 actions.updateTechnologies(gameEngine.technologies);
                 actions.updateVisibility();
                 showToast("Game loaded from the local save.", "success");
-              });
+              })();
             }
             break;
           case "p":

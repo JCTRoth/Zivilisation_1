@@ -78,8 +78,19 @@ export class GameRoom {
     if (this.saveStore.get('civ1_savegame') === null) {
       await this.engine.initialize(settingsFromLobby(this.lobby));
     } else if (!await this.engine.loadGame()) {
-      logger.warn('invalid save, starting fresh', { roomId: this.id });
+      logger.warn('invalid save, starting fresh', {
+        roomId: this.id,
+        reason: this.engine.getLastLoadError() ?? 'unknown',
+      });
       await this.engine.initialize(settingsFromLobby(this.lobby));
+    } else {
+      // The load resets the simulation clock (deadlines are closures and
+      // cannot be replayed); the autosave cadence starts again from tick 0.
+      logger.info('room restored from save', {
+        roomId: this.id,
+        turn: this.engine.currentTurn,
+        tick: this.engine.currentTick,
+      });
     }
     this.timer = setInterval(() => this.tick(), GameEngine.TICK_MS);
   }
@@ -186,6 +197,11 @@ export class GameRoom {
       const json = this.saveStore.get(slot);
       if (json && this.onSave) this.onSave(slot, json);
       this.dirty = false;
+    } else {
+      logger.warn('save failed', {
+        roomId: this.id,
+        reason: this.engine.getLastSaveError() ?? 'unknown',
+      });
     }
     return ok;
   }

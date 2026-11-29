@@ -60,6 +60,9 @@ export interface MakeEngineOptions {
    */
   rngSeed?: number;
   mapType?: string;
+  /** Explicit world dimensions (ignored by size-locked static maps). */
+  mapWidth?: number;
+  mapHeight?: number;
   numberOfCivilizations?: number;
   startingGold?: number;
   /** Set false to keep the raw engine (used by tests that stub subsystems). */
@@ -97,6 +100,8 @@ export async function makeEngine(options: MakeEngineOptions = {}): Promise<TestW
     seed = 20260925,
     rngSeed,
     mapType = 'CLOSEUP_1V1',
+    mapWidth,
+    mapHeight,
     numberOfCivilizations = 2,
     startingGold = 100,
     fixedAlliances,
@@ -131,6 +136,8 @@ export async function makeEngine(options: MakeEngineOptions = {}): Promise<TestW
     devMode: false,
     startingGold,
     mapSeed: seed,
+    ...(mapWidth !== undefined ? { mapWidth } : {}),
+    ...(mapHeight !== undefined ? { mapHeight } : {}),
     ...(rngSeed !== undefined ? { rngSeed } : {}),
     ...(fixedAlliances ? { fixedAlliances: true, teamAssignments } : {}),
     ...(humanPlayerIds !== undefined ? { humanPlayerIds } : {}),

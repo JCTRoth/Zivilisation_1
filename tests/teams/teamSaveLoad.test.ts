@@ -31,7 +31,7 @@ async function newTeamGame(): Promise<GameEngine> {
 }
 
 describe('fixed alliances save/load', () => {
-  it('writes version 5 and restores teams from game settings', async () => {
+  it('writes version 6 and restores teams from game settings', async () => {
     const engine = await newTeamGame();
     expect(engine.teamManager.enabled).toBe(true);
     expect(engine.civilizations.map((civ) => civ.teamId)).toEqual([0, 0, 1]);
@@ -40,7 +40,7 @@ describe('fixed alliances save/load', () => {
     const json = engine.getSaveJSON();
     expect(json).toBeTruthy();
     const parsed = JSON.parse(json!);
-    expect(parsed.version).toBe(5);
+    expect(parsed.version).toBe(6);
     expect(parsed.gameSettings.fixedAlliances).toBe(true);
     expect(parsed.gameSettings.teamAssignments).toEqual([0, 0, 1]);
     localStorage.setItem('civ1_savegame', json!);

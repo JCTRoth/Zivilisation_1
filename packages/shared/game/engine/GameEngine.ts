@@ -5,7 +5,7 @@ import { SMALL_ISLAND_MAX_TILES, VERY_SMALL_ISLAND_MAX_TILES, RESEARCH_UNLOCK_RO
 import { headlessRuntime, type GameRuntime } from '../../ports/runtime';
 import { createGameplayRng, type Rng } from './Rng';
 import { browserSaveStore, type SaveStore } from '../../ports/saveStore';
-import { isSupportedSaveVersion } from '../../types/saves';
+import { validateSaveJSON, CURRENT_SAVE_VERSION } from '../../types/saves';
 import { staticMapForMapType, SIZE_LOCKED_MAP_TYPES } from '../../data/maps/index';
 import { TECHNOLOGIES_DATA } from '../../data/TechnologyData';
 import { IMPROVEMENT_PROPERTIES, IMPROVEMENT_REQUIREMENTS, IMPROVEMENT_TYPES } from '../../data/TileImprovementConstants';
@@ -42,28 +42,30 @@ import {
 } from './BuildingEffects';
 import { isWideRiverTile } from './RiverRules';
 import { ProductionManager } from './ProductionManager';
-import { AutoProduction } from './AutoProduction';
+import { AutoProduction, type AutoProductionState } from './AutoProduction';
 import { UnitActionManager } from './UnitActionManager';
-import { TurnManager } from './TurnManager';
+import { TurnManager, TurnPhase } from './TurnManager';
 import { VictoryManager } from './VictoryManager';
 import { EnemySearcher, EnemyLocation, SearchResult } from './EnemySearcher';
 import { ScoutMemory } from './ScoutMemory';
 import { GoToManager } from './GoToManager';
-import { AIManager } from './AI/AIManager';
-import { AIEconomicManager } from './AI/AIEconomicManager';
+import { AIManager, type AIManagerState } from './AI/AIManager';
+import { AIEconomicManager, type AIEconomicManagerState } from './AI/AIEconomicManager';
 import { AICityManager } from './AI/AICityManager';
 import { BarbarianManager } from './BarbarianManager';
 import { UnitTurnQueue } from './UnitTurnQueue';
 import { DiplomacyManager } from './DiplomacyManager';
 import { TeamManager } from './TeamManager';
-import { TeamCoordinator } from './AI/TeamCoordinator';
-import { NomadManager } from './nomad/NomadManager';
+import { TeamCoordinator, type TeamCoordinatorState } from './AI/TeamCoordinator';
+import { NomadManager, type NomadManagerState } from './nomad/NomadManager';
 import type {
   DiplomatAction,
   DiplomatActionOptions,
   DiplomatActionResult,
   DiplomatTarget,
   DiplomacyProposal,
+  DiplomaticRelation,
+  DiplomacyEvent,
 } from './DiplomacyTypes';
 import { diplomatActionsFor } from './diplomacy/DiplomatAbilities';
 import { seededNoise } from './diplomacy/ProposalScoring';
@@ -77,7 +79,7 @@ import { WonderEffects } from './WonderEffects';
 import { AIResearch } from './AI/AIResearch';
 import MapGenerator from './MapGenerator/MapGenerator';
 import { MIN_CITY_CENTER_DISTANCE } from './SettlementEvaluator';
-import type { GameActions, Unit, City, CityGovernorMode, Civilization, VillageResult, Technology, ProductionItem, TradeRoute, SpecialistType } from '../../types/game';
+import type { GameActions, Unit, City, CityGovernorMode, Civilization, VillageResult, Technology, ProductionItem, TradeRoute, SpecialistType, GameResult } from '../../types/game';
 import type { Command, CommandContext, CommandRejection, CommandResult, SimpleCommandName } from '../../types/commands';
 import { debugLog } from '../../utils/DevLog';
 
@@ -91,6 +93,10 @@ const BRIDGE_BUILDING_TECH = 'engineering';
  * other side of every demand.
  */
 const DEFAULT_TRIBUTE_DEMAND = 50;
+
+/** Finite-number coercion for untrusted save fields. */
+const finiteNumber = (value: unknown, fallback: number): number =>
+  typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 
 /** Gold per turn a trade agreement pays when nobody said how much. */
 const DEFAULT_TRADE_GOLD_PER_TURN = 2;
@@ -286,6 +292,68 @@ export interface PlayerTurnStorage {
   turnData: Record<string, unknown>; // Custom per-turn data storage
 }
 
+/** The storage shape of a save after JSON round-tripping (maps are arrays). */
+interface SavePlayerStorage {
+  civilizationId?: number;
+  visibility?: boolean[];
+  explored?: boolean[];
+  lastKnownUnits?: Array<[string, Unit]>;
+  lastKnownCities?: Array<[string, City]>;
+  enemyLocations?: Array<[number, EnemyLocation[]]>;
+  scoutZones?: Array<{ minCol: number; maxCol: number; minRow: number; maxRow: number }>;
+  turnData?: unknown;
+}
+
+/**
+ * The v6 save envelope. The entities are left as records here because the
+ * on-disk shape deliberately differs from the live one (Sets become arrays,
+ * `capital` becomes an id). Normalisation happens once, in `loadGame`.
+ */
+interface SaveFileData {
+  version: number;
+  timestamp?: number;
+  gameSettings: GameSettings;
+  devMode?: boolean;
+  rngState?: number | null;
+  disasterRngState?: number;
+  commandSeqs?: Record<string, number>;
+  currentTurn?: number;
+  currentYear?: number;
+  activePlayer?: number;
+  phase?: string | null;
+  humanCivId?: number | null;
+  humanVisibility?: boolean[];
+  humanExplored?: boolean[];
+  roundNumber?: number;
+  map: MapData;
+  units: Array<Record<string, unknown>>;
+  cities: Array<Record<string, unknown>>;
+  civilizations: Array<Record<string, unknown>>;
+  technologies: Array<Record<string, unknown>>;
+  playerStorage?: Record<string, SavePlayerStorage>;
+  scoutDiscoveries?: Record<string, unknown[]>;
+  scoutMemoryRound?: number;
+  diplomacyRelations?: DiplomaticRelation[];
+  diplomacyEvents?: DiplomacyEvent[];
+  diplomacyContact?: string[];
+  diplomacyEmbassies?: string[];
+  warExhaustion?: Array<[number, number]>;
+  proposalSequence?: number;
+  unitLedger?: Record<string, { lost?: number; disbanded?: number }>;
+  unitPaths?: Record<string, Array<{ col: number; row: number }>>;
+  idCounters?: {
+    generic?: Array<[string, number]>;
+    units?: Array<[string, number]>;
+    cities?: Array<[number, number]>;
+  };
+  victory?: { isGameOver?: boolean; result?: GameResult | null };
+  ai?: AIManagerState;
+  autoProduction?: AutoProductionState;
+  aiEconomic?: AIEconomicManagerState | null;
+  teamCoordinator?: TeamCoordinatorState;
+  nomads?: NomadManagerState;
+}
+
 /**
  * Main Game Engine for React Civilization Clone
  * Manages all game systems and state
@@ -329,6 +397,17 @@ export default class GameEngine {
   currentTick = 0;
   private tickClockEnabled = false;
   private tickDeadlines: Array<{ tick: number; run: () => void }> = [];
+  /**
+   * Incremented at the start of every load. Long-running async work (the AI
+   * turn, GoTo execution) captures it and aborts when it changes, so a turn
+   * that was in flight when the player loaded cannot keep mutating the NEW
+   * world after the load completed.
+   */
+  private loadEpoch = 0;
+  /** Last load failure reason, for the UI/server log. */
+  private lastLoadError: string | null = null;
+  /** Last serialization/write failure reason, for the UI/server log. */
+  private lastSaveError: string | null = null;
 
   enableTickClock(): void {
     this.tickClockEnabled = true;
@@ -371,6 +450,32 @@ export default class GameEngine {
     for (const deadline of due) deadline.run();
   }
 
+  /** Monotonic load generation. Async work must stop when this changes. */
+  getLoadEpoch(): number {
+    return this.loadEpoch;
+  }
+
+  /** Start a new load generation; every older async turn is now stale. */
+  bumpLoadEpoch(): number {
+    return ++this.loadEpoch;
+  }
+
+  /** Why the last load failed, or null after a successful load. */
+  getLastLoadError(): string | null {
+    return this.lastLoadError;
+  }
+
+  /** Why the last save/serialization failed, or null after a success. */
+  getLastSaveError(): string | null {
+    return this.lastSaveError;
+  }
+
+  /** Cancel every pending tick deadline (load replaces the simulation). */
+  private clearTickDeadlines(): void {
+    this.tickDeadlines = [];
+    this.currentTick = 0;
+  }
+
   /** Highest command seq accepted per seat — persisted for idempotent retries. */
   private readonly commandSeqs = new Map<number, number>();
 
@@ -408,6 +513,85 @@ export default class GameEngine {
     this.idCounters.set(prefix, next);
     return `${prefix}_${next}`;
   }
+
+  /** Snapshot every id counter so dead suffixes are never reused after a load. */
+  private exportIdCounters(): NonNullable<SaveFileData['idCounters']> {
+    return {
+      generic: [...this.idCounters.entries()],
+      units: [...this.unitIdCounters.entries()],
+      cities: [...this.cityIdCounters.entries()],
+    };
+  }
+
+  /**
+   * Restore the monotonic counters. Saves before v6 have none: derive the
+   * per-(civ,type) and per-civ floors from the live ids so a new spawn cannot
+   * collide with something already on the board. Dead suffixes from those old
+   * saves are unknowable, which is why v6 stores the counters explicitly.
+   */
+  private restoreIdCounters(data: SaveFileData['idCounters']): void {
+    this.idCounters.clear();
+    this.unitIdCounters.clear();
+    this.cityIdCounters.clear();
+    if (!data) {
+      this.seedIdCountersFromLiveState();
+      return;
+    }
+    if (Array.isArray(data.generic)) {
+      for (const entry of data.generic) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [prefix, value] = entry;
+        if (typeof prefix === 'string' && typeof value === 'number' && Number.isFinite(value)) {
+          this.idCounters.set(prefix, Math.max(0, Math.floor(value)));
+        }
+      }
+    }
+    if (Array.isArray(data.units)) {
+      for (const entry of data.units) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [key, value] = entry;
+        if (typeof key === 'string' && typeof value === 'number' && Number.isFinite(value)) {
+          this.unitIdCounters.set(key, Math.max(0, Math.floor(value)));
+        }
+      }
+    }
+    if (Array.isArray(data.cities)) {
+      for (const entry of data.cities) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [civId, value] = entry;
+        if (typeof civId === 'number' && typeof value === 'number' && Number.isFinite(value)) {
+          this.cityIdCounters.set(civId, Math.max(0, Math.floor(value)));
+        }
+      }
+    }
+    this.seedIdCountersFromLiveState();
+  }
+
+  /** Raise the id-counter floors to the highest suffix on the loaded board. */
+  private seedIdCountersFromLiveState(): void {
+    for (const unit of this.units) {
+      if (!unit || typeof unit.id !== 'string' || typeof unit.type !== 'string') continue;
+      if (typeof unit.civilizationId !== 'number') continue;
+      const prefix = `${unit.type}_${unit.civilizationId}_`;
+      if (!unit.id.startsWith(prefix)) continue;
+      const suffix = parseInt(unit.id.slice(prefix.length), 10);
+      if (!Number.isInteger(suffix) || suffix < 0) continue;
+      const key = `${unit.civilizationId}:${unit.type}`;
+      this.unitIdCounters.set(key, Math.max(this.unitIdCounters.get(key) ?? -1, suffix));
+    }
+    for (const city of this.cities) {
+      if (!city || typeof city.id !== 'string' || typeof city.civilizationId !== 'number') continue;
+      const prefix = `city_${city.civilizationId}_`;
+      if (!city.id.startsWith(prefix)) continue;
+      const suffix = parseInt(city.id.slice(prefix.length), 10);
+      if (!Number.isInteger(suffix) || suffix < 0) continue;
+      this.cityIdCounters.set(
+        city.civilizationId,
+        Math.max(this.cityIdCounters.get(city.civilizationId) ?? -1, suffix),
+      );
+    }
+  }
+
   squareGrid: SquareGrid | null;
   map: MapData | null;
   units: Unit[];
@@ -497,7 +681,8 @@ export default class GameEngine {
   /**
    * The opening visitors (single-human games): a neutral horde camps near
    * the player, parleys once, and can be hired by anyone before it walks off.
-   * Session-only state — v1 nomads never survive a save.
+   * v6 persists the whole tribe; saves before v6 still load with the old
+   * wipe (there is no tribe block to reconstruct).
    */
   nomadManager: NomadManager;
 
@@ -656,10 +841,11 @@ export default class GameEngine {
    */
   private initializePlayerStorage(civilizationId: number): void {
     if (!this.playerStorage.has(civilizationId)) {
+      const size = this.fogArraySize();
       this.playerStorage.set(civilizationId, {
         civilizationId,
-        visibility: new Array(Constants.MAP_WIDTH * Constants.MAP_HEIGHT).fill(false),
-        explored: new Array(Constants.MAP_WIDTH * Constants.MAP_HEIGHT).fill(false),
+        visibility: new Array(size).fill(false),
+        explored: new Array(size).fill(false),
         lastKnownUnits: new Map(),
         lastKnownCities: new Map(),
         enemyLocations: new Map(), // Map from enemy civId to EnemyLocation[]
@@ -667,6 +853,37 @@ export default class GameEngine {
         turnData: {}
       });
 
+    }
+  }
+
+  /**
+   * Number of fog cells for the CURRENT map. The old code always allocated the
+   * default 80×50, but every index is computed with the actual map width, so
+   * any other map size either wrote out of bounds (wider maps) or used the
+   * wrong stride (narrower maps).
+   */
+  private fogArraySize(): number {
+    const width = this.map?.width ?? Constants.MAP_WIDTH;
+    const height = this.map?.height ?? Constants.MAP_HEIGHT;
+    return width * height;
+  }
+
+  /**
+   * Resize every civ's fog arrays to the current map. Called after the map is
+   * assigned during a load, before the saved cells are copied in. Existing
+   * values are preserved up to the shorter length.
+   */
+  private resizePlayerStorageForMap(): void {
+    const size = this.fogArraySize();
+    const resize = (source: boolean[]): boolean[] => {
+      const next = new Array<boolean>(size).fill(false);
+      const limit = Math.min(size, source.length);
+      for (let i = 0; i < limit; i++) next[i] = source[i] === true;
+      return next;
+    };
+    for (const storage of this.playerStorage.values()) {
+      storage.visibility = resize(storage.visibility);
+      storage.explored = resize(storage.explored);
     }
   }
 
@@ -9405,6 +9622,11 @@ const occupiedLandmasses = new Set(
    * player storage, and unit GoTo paths for full game restoration.
    */
   getSaveJSON(): string | null {
+    this.lastSaveError = null;
+    if (!this.isInitialized || !this.map) {
+      this.lastSaveError = 'game is not initialized';
+      return null;
+    }
     try {
       // Serialize playerStorage (per-player visibility, explored, AI state)
       const playerStorageSerialized: Record<number, unknown> = {};
@@ -9488,7 +9710,18 @@ const occupiedLandmasses = new Set(
       // are not part of the engine map. Persist them (derived from the human's
       // player storage, map-width stride) so loading restores the explored
       // overlay instead of a fully dark or stale map.
-      const humanCiv = this.civilizations.find((c) => c.isHuman) ?? this.civilizations[0];
+      // Hotseat: the fog overlay belongs to the seat currently playing, not
+      // always the first human. During an AI turn it falls back to the first
+      // human observer.
+      const humanIds = Array.isArray(this.gameSettings?.humanPlayerIds)
+        ? this.gameSettings.humanPlayerIds
+        : [];
+      const activeHuman = humanIds.includes(this.activePlayer)
+        ? this.civilizations.find((c) => c.id === this.activePlayer)
+        : undefined;
+      const humanCiv = activeHuman
+        ?? this.civilizations.find((c) => c.isHuman)
+        ?? this.civilizations[0];
       const humanStorage = humanCiv ? this.playerStorage.get(humanCiv.id) : undefined;
       const saveMapWidth = this.map?.width ?? Constants.MAP_WIDTH;
       const saveMapHeight = this.map?.height ?? Constants.MAP_HEIGHT;
@@ -9505,12 +9738,14 @@ const occupiedLandmasses = new Set(
       }
 
       const saveData = {
-        // v5: fixed alliances (locked teams) — gameSettings.fixedAlliances /
-        // teamAssignments and the denormalised Civilization.teamId. v1–v4
-        // saves still load as ordinary free-for-all games.
-        version: 5,
+        // v6: every simulation-affecting system round-trips. v1–v5 remain
+        // loadable and receive the documented defaults for the new blocks.
+        version: CURRENT_SAVE_VERSION,
         timestamp: Date.now(),
         gameSettings: this.gameSettings,
+        // Dev mode changes visibility for the engine, not just the renderer,
+        // so it is game state and must travel with the save.
+        devMode: this.devMode,
         // Resume the exact RNG streams after load: same save + same commands
         // must replay identically, including combat and disaster rolls.
         rngState: this._rng.getState?.() ?? null,
@@ -9524,8 +9759,19 @@ const occupiedLandmasses = new Set(
         humanVisibility,
         humanExplored,
         roundNumber: this.roundManager ? this.roundManager.getRoundNumber() : 0,
-        map: this.map,
-        units: this.units.map(u => ({ ...u })),
+        // `visibility`/`revealed` are derived from `humanVisibility` /
+        // `humanExplored` and the player storage. Keeping a second copy in
+        // the map made load→save non-idempotent; load reconstructs them.
+        map: this.map
+          ? { ...this.map, visibility: undefined, revealed: undefined }
+          : null,
+        // Sets serialise as `{}` in JSON. Every Set-bearing field is written
+        // as an array here and rehydrated in `loadGame`.
+        units: this.units.map(u => ({
+          ...u,
+          _blockedSettlementTargets: [...(u._blockedSettlementTargets ?? [])],
+          _blockedScoutTargets: [...(u._blockedScoutTargets ?? [])],
+        })),
         // `workingTiles` / `userAssignedTiles` are Sets, which JSON serialises
         // as `{}` — store them as plain arrays so a reload keeps the citizen
         // layout and the player's manual allocations.
@@ -9533,22 +9779,46 @@ const occupiedLandmasses = new Set(
           ...c,
           workingTiles: [...(c.workingTiles ?? [])],
           userAssignedTiles: [...(c.userAssignedTiles ?? [])],
+          supportedUnitIds: [...(c.supportedUnitIds ?? [])],
         })),
-        civilizations: this.civilizations.map(c => ({ ...c })),
+        // `capital` is a live object reference. Storing the whole city again
+        // produced a detached duplicate after load, so only the id travels and
+        // the reference is relinked once `cities` is restored.
+        civilizations: this.civilizations.map(c => ({
+          ...c,
+          warWith: [...(c.warWith ?? [])],
+          capitalId: c.capital?.id ?? null,
+          capital: null,
+        })),
         technologies: this.technologies,
-        // New fields for full state restoration
+        // Full state restoration
         playerStorage: playerStorageSerialized,
         scoutDiscoveries,
         diplomacyRelations,
         diplomacyEvents,
         diplomacyContact,
         diplomacyEmbassies,
+        warExhaustion: this.diplomacyManager?.exportWarExhaustion?.() ?? [],
+        proposalSequence: this.diplomacyManager?.getProposalSequence?.() ?? 0,
         unitLedger: this.exportUnitLedger(),
         unitPaths,
         scoutMemoryRound: this.scoutMemory ? this.scoutMemory.getCurrentRound() : 0,
+        idCounters: this.exportIdCounters(),
+        victory: {
+          isGameOver: this.isGameOver,
+          result: this.victoryManager?.getResult?.() ?? null,
+        },
+        ai: this.aiManager?.exportState?.() ?? null,
+        autoProduction: this.autoProduction?.exportState?.() ?? null,
+        aiEconomic: this.aiEconomicManager?.exportState?.() ?? null,
+        teamCoordinator: this.teamCoordinator?.exportState?.() ?? null,
+        nomads: this.nomadManager?.exportState?.() ?? null,
+        // The simulation clock is deliberately absent: its deadlines are
+        // closures and cannot be serialized. Load resets the clock to 0.
       };
       return JSON.stringify(saveData);
     } catch (e) {
+      this.lastSaveError = e instanceof Error ? e.message : String(e);
       console.error('[GameEngine] getSaveJSON failed:', e);
       return null;
     }
@@ -9560,8 +9830,12 @@ const occupiedLandmasses = new Set(
   saveGame(slot: string = 'civ1_savegame'): boolean {
     try {
       const json = this.getSaveJSON();
-      if (!json) return false;
+      if (!json) {
+        this.lastSaveError = this.lastSaveError ?? 'serialization failed';
+        return false;
+      }
       this.saveStore.set(slot, json);
+      this.lastSaveError = null;
       console.log(`[GameEngine] Game saved (${(json.length / 1024).toFixed(1)} KB) to ${slot}`);
 
       if (this.onStateChange) {
@@ -9570,6 +9844,7 @@ const occupiedLandmasses = new Set(
 
       return true;
     } catch (e) {
+      this.lastSaveError = e instanceof Error ? e.message : String(e);
       console.error('[GameEngine] Save failed:', e);
       return false;
     }
@@ -9584,118 +9859,209 @@ const occupiedLandmasses = new Set(
    * slot.
    */
   async loadGame(slot: string = 'civ1_savegame'): Promise<boolean> {
+    return this.loadGameJSONInternal(this.saveStore.get(slot), `slot "${slot}"`);
+  }
+
+  /**
+   * Load a save blob that did not come from the store (an imported file).
+   * Validation happens before anything is written to the campaign library, so
+   * a file the engine rejects never becomes a stored campaign.
+   */
+  async loadGameJSON(json: string): Promise<boolean> {
+    return this.loadGameJSONInternal(json, 'imported save');
+  }
+
+  private async loadGameJSONInternal(json: string | null, source: string): Promise<boolean> {
+    this.lastLoadError = null;
+    if (!json) {
+      this.lastLoadError = `no save in ${source}`;
+      console.warn(`[GameEngine] No save game found in ${source}`);
+      return false;
+    }
+
+    // ── Validate BEFORE touching the running game ──
+    // A versioned but malformed blob must be rejected without wiping the game
+    // the player is currently in. The envelope check covers the fields the
+    // loader dereferences unconditionally; the structure check covers the
+    // engine's own invariants (unique ids, a map that matches its size).
+    const validation = validateSaveJSON(json);
+    if (!validation.ok) {
+      const failure = validation as { reason: string; detail: string };
+      this.lastLoadError = `${failure.reason}: ${failure.detail}`;
+      console.warn('[GameEngine] Refusing save:', this.lastLoadError);
+      return false;
+    }
+    const save = validation.data as unknown as SaveFileData;
+    const structuralError = this.validateSaveStructure(save);
+    if (structuralError) {
+      this.lastLoadError = `invalid-field: ${structuralError}`;
+      console.warn('[GameEngine] Refusing save:', this.lastLoadError);
+      return false;
+    }
+
+    // ── Quiesce the previous session ──
+    // A load can race an AI turn or a GoTo walk. Bump the generation first:
+    // every in-flight async path captures it and returns on change. Pause so
+    // no new work starts, then give the old work a bounded window to unwind.
+    const myEpoch = this.bumpLoadEpoch();
+    this.isPaused = true;
+    this.clearTickDeadlines();
+    const idle = await this.roundManager.waitForIdle();
+    if (this.getLoadEpoch() !== myEpoch) {
+      this.lastLoadError = 'superseded by a newer load';
+      return false;
+    }
+    if (!idle) {
+      console.warn('[GameEngine] A previous AI turn did not quiesce in time; its load-epoch guard stops it mutating the loaded game');
+    }
+
     try {
-      const json = this.saveStore.get(slot);
-      if (!json) {
-        console.warn(`[GameEngine] No save game found in slot "${slot}"`);
-        return false;
-      }
+      // ── Full reset (same set as newGame/restart, plus every new manager) ──
+      this.resetForLoad();
 
-      const saveData = JSON.parse(json);
-      // The version gate lives in `types/saves.ts` so the UI's file picker and
-      // the engine can never drift apart again.
-      if (!saveData || !isSupportedSaveVersion(saveData.version)) {
-        console.warn('[GameEngine] Invalid or incompatible save data, version:', saveData?.version);
-        return false;
-      }
-
-      // ── Full internal reset before loading ──
-      // This prevents any old state from leaking into the loaded game
-      this.isGameOver = true;
-      this.isInitialized = false;
-      this.map = null;
-      this.units = [];
-      this.cities = [];
-      this.civilizations = [];
-      this.technologies = [];
-      this.squareGrid = null;
-
-      // Reset all subsystems
-      this.playerStorage.clear();
-      this.unitLedger.clear();
-      this.countedDefeats.clear();
-      this.scoutMemory.clear();
-      this.diplomacyManager.reset();
-      this.teamManager.reset();
-      this.victoryManager.reset();
-      this.victoryManager.syncStoreActions(this.storeActions);
-
-      // ── Restore state from save ──
-      this.gameSettings = saveData.gameSettings;
-      if (typeof saveData.rngState === 'number') {
+      // ── Scalars, settings and deterministic streams ──
+      this.gameSettings = save.gameSettings;
+      // v6 writes the flag at the top level; a v5 setup blob may still carry
+      // it inside gameSettings, so accept that as a migration fallback.
+      this.devMode = save.devMode === true
+        || (save.gameSettings as unknown as { devMode?: unknown }).devMode === true;
+      if (typeof save.rngState === 'number') {
         // A fresh engine's default stream delegates to Math.random and has no
         // state: install a real PRNG first, then restore the saved position.
-        this.seedRng(this.gameSettings?.rngSeed ?? saveData.rngState);
-        this._rng.setState?.(saveData.rngState);
+        this.seedRng(finiteNumber(this.gameSettings?.rngSeed, save.rngState));
+        this._rng.setState?.(save.rngState);
       } else if (typeof this.gameSettings?.rngSeed === 'number') {
         this.seedRng(this.gameSettings.rngSeed);
       }
-      if (typeof saveData.disasterRngState === 'number') {
-        this.disasterManager.setRngState(saveData.disasterRngState);
+      if (typeof save.disasterRngState === 'number') {
+        this.disasterManager.setRngState(save.disasterRngState);
       }
-      this.restoreCommandSeqs(saveData.commandSeqs);
-      this.currentTurn = saveData.currentTurn;
-      this.currentYear = saveData.currentYear;
-      this.activePlayer = saveData.activePlayer;
-      this.map = saveData.map;
-      this.units = saveData.units;
-      // v1/v2 saves stored a hull's single passenger in `cargoUnitId`. Fold it
-      // into `cargoUnitIds` so a loaded Ferry reads its cargo through
-      // `getFerryCargo()` instead of appearing empty.
-      for (const unit of this.units) {
+      this.restoreCommandSeqs(save.commandSeqs);
+      this.currentTurn = finiteNumber(save.currentTurn, 1);
+      this.currentYear = finiteNumber(save.currentYear, -4000);
+      this.activePlayer = finiteNumber(save.activePlayer, 0);
+
+      // ── World ──
+      this.map = save.map;
+      this.squareGrid = new SquareGrid(this.map.width, this.map.height);
+
+      const strings = (value: unknown): string[] =>
+        Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+
+      const savedUnits = save.units as unknown as Unit[];
+      this.units = [];
+      for (const raw of savedUnits) {
+        const source = raw as unknown as Record<string, unknown>;
+        const unit = { ...(raw as Unit) };
+        // v1/v2 stored a hull's single passenger in `cargoUnitId`. Fold it into
+        // `cargoUnitIds` so a loaded Ferry reads its cargo through
+        // `getFerryCargo()` instead of appearing empty.
         if (unit.cargoUnitId && !Array.isArray(unit.cargoUnitIds)) {
           unit.cargoUnitIds = [unit.cargoUnitId];
+          unit.cargoUnitId = null;
+        } else if ('cargoUnitId' in unit) {
+          unit.cargoUnitId = null;
         }
-        unit.cargoUnitId = null;
-        // Saves written before the rank system have no `rank`/`experience`
-        // fields; derive them (legacy `isVeteran` units become Seasoned).
         normalizeUnitRankFields(unit);
+        // Sets serialise as `{}`; a saved array is the only valid form. Old
+        // saves (and hand-edited ones) simply start with no blocked targets.
+        unit._blockedSettlementTargets = new Set<string>(strings(source._blockedSettlementTargets));
+        unit._blockedScoutTargets = new Set<string>(strings(source._blockedScoutTargets));
+        // Defeated units are only waiting for an animation timer that cannot
+        // be serialized. Restoring one would leave a corpse on the board
+        // forever, so drop it now, before references are resolved.
+        if (unit.isDefeated) continue;
+        this.units.push(unit);
       }
-      this.cities = saveData.cities;
-      this.civilizations = saveData.civilizations;
-      this.technologies = saveData.technologies;
 
+      this.cities = (save.cities as unknown as City[]).map((raw) => {
+        const source = raw as unknown as Record<string, unknown>;
+        const city = { ...(raw as City) };
+        city.workingTiles = new Set<string>(strings(source.workingTiles));
+        city.userAssignedTiles = new Set<string>(strings(source.userAssignedTiles));
+        city.supportedUnitIds = new Set<string>(strings(source.supportedUnitIds));
+        return city;
+      });
+
+      const savedCapitalIds = new Map<number, string>();
+      this.civilizations = (save.civilizations as unknown as Civilization[]).map((raw) => {
+        const source = raw as unknown as Record<string, unknown>;
+        const civ = { ...(raw as Civilization) };
+        civ.warWith = new Set<number>();
+        const rawCapital = source.capital as { id?: unknown } | null | undefined;
+        const capitalId = typeof source.capitalId === 'string'
+          ? source.capitalId
+          : rawCapital && typeof rawCapital.id === 'string'
+            ? rawCapital.id
+            : null;
+        if (capitalId) savedCapitalIds.set(civ.id, capitalId);
+        // The live reference is relinked below, once `cities` exists.
+        civ.capital = null;
+        return civ;
+      });
+      this.technologies = save.technologies as unknown as Technology[];
+
+      if (!this.civilizations.some((civ) => civ.id === this.activePlayer)) {
+        this.activePlayer = this.civilizations[0]?.id ?? 0;
+      }
+
+      const cityById = new Map(this.cities.map((city) => [city.id, city]));
+      for (const civ of this.civilizations) {
+        const savedCapitalId = savedCapitalIds.get(civ.id);
+        const capital = savedCapitalId ? cityById.get(savedCapitalId) ?? null : null;
+        civ.capital = capital && capital.civilizationId === civ.id ? capital : null;
+        // A city flagged as the capital is the next-best reference if the id
+        // was missing. Only a capital the save NAMED but whose city did not
+        // survive is repaired through `ensureCapital`; a civ that legitimately
+        // had no capital must stay without one, or every load would invent a
+        // Palace that was never built.
+        if (!civ.capital) {
+          civ.capital = this.cities.find((city) => city.civilizationId === civ.id && city.isCapital) ?? null;
+        }
+        if (!civ.capital && savedCapitalId !== undefined) {
+          this.governmentManager.ensureCapital(civ.id);
+        }
+      }
+
+      const liveUnitIds = new Set(this.units.map((unit) => unit.id));
+      const cityIds = new Set(this.cities.map((city) => city.id));
+      for (const unit of this.units) {
+        // References to corpses / consumed ferries / razed cities cannot be
+        // actioned anymore. Drop them rather than leave a dangling id that a
+        // future unit could inherit.
+        if (Array.isArray(unit.cargoUnitIds)) {
+          unit.cargoUnitIds = unit.cargoUnitIds.filter((id) => liveUnitIds.has(id));
+        }
+        if (unit.embarkedOn && !liveUnitIds.has(unit.embarkedOn)) unit.embarkedOn = null;
+        if (unit._aiGuardId && !liveUnitIds.has(unit._aiGuardId)) unit._aiGuardId = null;
+        if (unit._aiGuardFor && !liveUnitIds.has(unit._aiGuardFor)) unit._aiGuardFor = null;
+        if (unit.fishingRoute && !cityIds.has(unit.fishingRoute.homeCityId)) unit.fishingRoute = null;
+        if (
+          unit.tradeShipRoute &&
+          (!cityIds.has(unit.tradeShipRoute.homeCityId) || !cityIds.has(unit.tradeShipRoute.destCityId))
+        ) {
+          unit.tradeShipRoute = null;
+        }
+      }
+
+      // ── Teams ──
       // Fixed alliances are derived from gameSettings, never trusted from the
       // denormalised `civ.teamId`. A v4 save has neither field, so this simply
       // disables the mode and leaves the game as a free-for-all.
       this.teamManager.configure(this.gameSettings, this.civilizations.length);
       this.teamManager.applyToCivilizations();
-      // Session-only directives (claims, POIs) never ride in the save —
-      // drop whatever the previous game left behind.
-      this.teamCoordinator.reset();
-      this.nomadManager.reset();
 
-      // Citizen tile sets are `Set`s, which JSON turns into `{}` — rehydrate
-      // them (pins included) or every `.has()` call on a restored city throws
-      // and the player's manual allocations would silently be lost.
-      for (const city of this.cities) {
-        city.workingTiles = new Set<string>(
-          Array.isArray(city.workingTiles) ? city.workingTiles : [],
-        );
-        city.userAssignedTiles = new Set<string>(
-          Array.isArray(city.userAssignedTiles) ? city.userAssignedTiles : [],
-        );
-      }
-      this.isInitialized = true;
-      this.isGameOver = false;
-
-      // Recreate grid from saved map dimensions
-      if (this.map) {
-        this.squareGrid = new SquareGrid(this.map.width, this.map.height);
-      }
-
-      // ── Restore diplomacy state ──
-      this.diplomacyManager.initialize(this.civilizations.map((c: Civilization) => c.id));
-      if (saveData.version >= 2 && saveData.diplomacyRelations) {
-        this.diplomacyManager.restoreRelations(saveData.diplomacyRelations);
+      // ── Diplomacy ──
+      this.diplomacyManager.initialize(this.civilizations.map((civ) => civ.id));
+      if (save.version >= 2 && Array.isArray(save.diplomacyRelations)) {
+        this.diplomacyManager.restoreRelations(save.diplomacyRelations);
       }
       // v3 and earlier had no opinion ledger. Their `reputationModifier` and
       // broken-treaty counters are the closest equivalent of goodwill, so
-      // migrate them rather than starting every pair from zero — otherwise
-      // loading a long game would make every AI forget the war you had.
-      if (saveData.version < 4 && Array.isArray(saveData.diplomacyRelations)) {
-        for (const raw of saveData.diplomacyRelations) {
-          const rel = raw as {
+      // migrate them rather than starting every pair from zero.
+      if (save.version < 4 && Array.isArray(save.diplomacyRelations)) {
+        for (const raw of save.diplomacyRelations) {
+          const rel = raw as unknown as {
             civA: number;
             civB: number;
             reputationModifier?: number;
@@ -9707,8 +10073,6 @@ const occupiedLandmasses = new Set(
           if (!restored) continue;
           const legacy = rel.reputationModifier ?? 0;
           const brokenTotal = (rel.treatiesBrokenByA ?? 0) + (rel.treatiesBrokenByB ?? 0);
-          // Broken treaties used to cost `broken × 15` of goodwill in the
-          // attitude score; reproduce that once, then let the ledger take over.
           const migrated = Math.max(-100, Math.min(100, legacy - brokenTotal * 15));
           restored.opinionAtoB.goodwill = migrated;
           restored.opinionBtoA.goodwill = migrated;
@@ -9723,115 +10087,113 @@ const occupiedLandmasses = new Set(
           }
         }
       }
-      if (saveData.version >= 2 && saveData.diplomacyEvents) {
-        this.diplomacyManager.restoreEventLog(saveData.diplomacyEvents);
+      if (save.version >= 2 && Array.isArray(save.diplomacyEvents)) {
+        this.diplomacyManager.restoreEventLog(save.diplomacyEvents);
       }
       // Who has met whom. Saves predating this field treat every known pair as
       // met, so loading an old game does not blank the diplomacy screen.
-      if (Array.isArray(saveData.diplomacyContact)) {
-        this.diplomacyManager.restoreContactedPairs(saveData.diplomacyContact);
+      if (Array.isArray(save.diplomacyContact)) {
+        this.diplomacyManager.restoreContactedPairs(save.diplomacyContact);
       } else {
         this.diplomacyManager.markAllContactsMet();
       }
-      // Embassies are a save v4+ fact; older saves simply have none, so the
-      // negotiation screen stays locked until a diplomat founds one.
-      if (Array.isArray(saveData.diplomacyEmbassies)) {
-        this.diplomacyManager.restoreEmbassyPairs(saveData.diplomacyEmbassies);
+      // Embassies are a save v4+ fact; older saves simply have none.
+      if (Array.isArray(save.diplomacyEmbassies)) {
+        this.diplomacyManager.restoreEmbassyPairs(save.diplomacyEmbassies);
       }
+      // v6 adds war wear and the proposal counter. Both are real simulation
+      // state (peace appetite, proposal ids), not caches.
+      this.diplomacyManager.restoreWarExhaustion(save.warExhaustion);
+      this.diplomacyManager.restoreProposalSequence(save.proposalSequence);
       // Locked teams run last: they override any stale war/peace state in an
-      // older or hand-edited save and restore contact/embassy/open borders.
+      // older or hand-edited save.
       this.diplomacyManager.applyTeamInvariants();
-      // Unit-loss tallies for the statistics screen. Absent from saves written
-      // before it existed, which simply start at zero rather than failing.
-      if (saveData.unitLedger && typeof saveData.unitLedger === 'object') {
-        this.restoreUnitLedger(saveData.unitLedger as Record<string, { lost?: number; disbanded?: number }>);
+      this.rebuildWarWithFromDiplomacy();
+
+      // ── Victory / end state ──
+      const savedResult = save.victory?.result ?? null;
+      this.victoryManager.restoreResult(savedResult);
+      this.isGameOver = save.victory?.isGameOver === true || savedResult !== null;
+      this.victoryManager.syncStoreActions(this.storeActions);
+
+      // ── Unit-loss tallies ──
+      if (save.unitLedger && typeof save.unitLedger === 'object') {
+        this.restoreUnitLedger(save.unitLedger);
       } else {
         this.restoreUnitLedger(undefined);
       }
 
-      this.victoryManager.syncStoreActions(this.storeActions);
-
-      // ── Restore player storage (per-player visibility, explored maps) ──
-      if (saveData.version >= 2 && saveData.playerStorage) {
-        for (const [civIdStr, stored] of Object.entries(saveData.playerStorage)) {
+      // ── Player storage (per-player visibility, explored maps, AI state) ──
+      for (const civ of this.civilizations) this.initializePlayerStorage(civ.id);
+      this.resizePlayerStorageForMap();
+      if (save.version >= 2 && save.playerStorage) {
+        for (const [civIdStr, stored] of Object.entries(save.playerStorage)) {
           const civId = Number(civIdStr);
-          const storage = stored as {
-            visibility?: boolean[];
-            explored?: boolean[];
-            lastKnownUnits?: Array<[string, Unit]>;
-            lastKnownCities?: Array<[string, City]>;
-            enemyLocations?: Array<[string, EnemyLocation[]]>;
-            scoutZones?: Array<{ minCol: number; maxCol: number; minRow: number; maxRow: number }>;
-            turnData?: unknown;
-          };
+          if (!Number.isFinite(civId) || !stored || typeof stored !== 'object') continue;
           this.initializePlayerStorage(civId);
           const current = this.playerStorage.get(civId);
-          if (current) {
-            // Restore visibility/explored arrays
-            if (Array.isArray(storage.visibility)) {
-              for (let i = 0; i < storage.visibility.length; i++) {
-                current.visibility[i] = storage.visibility[i];
-              }
-            }
-            if (Array.isArray(storage.explored)) {
-              for (let i = 0; i < storage.explored.length; i++) {
-                current.explored[i] = storage.explored[i];
-              }
-            }
-            // Restore last known units
-            current.lastKnownUnits = new Map();
-            if (Array.isArray(storage.lastKnownUnits)) {
-              for (const [key, val] of storage.lastKnownUnits) {
-                current.lastKnownUnits.set(key, val);
-              }
-            }
-            // Restore last known cities
-            current.lastKnownCities = new Map();
-            if (Array.isArray(storage.lastKnownCities)) {
-              for (const [key, val] of storage.lastKnownCities) {
-                current.lastKnownCities.set(key, val);
-              }
-            }
-            // Restore enemy locations
-            current.enemyLocations = new Map();
-            if (Array.isArray(storage.enemyLocations)) {
-              for (const [key, val] of storage.enemyLocations) {
-                current.enemyLocations.set(Number(key), val);
-              }
-            }
-            // Restore scout zones
-            current.scoutZones = Array.isArray(storage.scoutZones)
-              ? storage.scoutZones.map((z: { minCol: number; maxCol: number; minRow: number; maxRow: number }) => ({ ...z }))
-              : [];
-            // Restore AI turn data
-            current.turnData = storage.turnData
-              ? JSON.parse(JSON.stringify(storage.turnData))
-              : {};
+          if (!current) continue;
+          const size = this.fogArraySize();
+          if (Array.isArray(stored.visibility)) {
+            const limit = Math.min(size, stored.visibility.length);
+            for (let i = 0; i < limit; i++) current.visibility[i] = stored.visibility[i] === true;
           }
+          if (Array.isArray(stored.explored)) {
+            const limit = Math.min(size, stored.explored.length);
+            for (let i = 0; i < limit; i++) current.explored[i] = stored.explored[i] === true;
+          }
+          current.lastKnownUnits = new Map();
+          if (Array.isArray(stored.lastKnownUnits)) {
+            for (const [key, value] of stored.lastKnownUnits) {
+              if (typeof key === 'string' && value) current.lastKnownUnits.set(key, value);
+            }
+          }
+          current.lastKnownCities = new Map();
+          if (Array.isArray(stored.lastKnownCities)) {
+            for (const [key, value] of stored.lastKnownCities) {
+              if (typeof key === 'string' && value) current.lastKnownCities.set(key, value);
+            }
+          }
+          current.enemyLocations = new Map();
+          if (Array.isArray(stored.enemyLocations)) {
+            for (const [key, value] of stored.enemyLocations) {
+              if (typeof key === 'number' && Array.isArray(value)) current.enemyLocations.set(key, value);
+            }
+          }
+          current.scoutZones = Array.isArray(stored.scoutZones)
+            ? stored.scoutZones
+                .filter((zone) => !!zone && typeof zone === 'object')
+                .map((zone) => ({ ...zone }))
+            : [];
+          current.turnData = stored.turnData
+            ? JSON.parse(JSON.stringify(stored.turnData)) as Record<string, unknown>
+            : {};
         }
       }
 
       // Locked teams share sight: re-union every teammate's fog after the save
-      // is restored. New saves already carry shared vision, but this makes an
+      // is restored. New saves already carry shared vision; this makes an
       // older (or hand-edited) save share too — and it is idempotent.
       this.shareTeamVision();
 
-      // ── Restore scout memory discoveries ──
-      if (saveData.version >= 2 && saveData.scoutDiscoveries) {
-        // Restore round number first
-        if (typeof saveData.scoutMemoryRound === 'number') {
-          this.scoutMemory.setCurrentRound(saveData.scoutMemoryRound);
+      // ── Scout memory ──
+      if (save.version >= 2 && save.scoutDiscoveries) {
+        if (typeof save.scoutMemoryRound === 'number') {
+          this.scoutMemory.setCurrentRound(save.scoutMemoryRound);
         }
-        this.scoutMemory.restoreDiscoveries(saveData.scoutDiscoveries);
+        this.scoutMemory.restoreDiscoveries(save.scoutDiscoveries as Record<number, unknown[]>);
       }
 
-      // ── Restore unit GoTo paths ──
-      // Restore through the GoToManager (it mirrors into the TurnManager);
-      // writing only to the TurnManager left the manager's own map empty, so
-      // "cancel path"/step execution disagreed about the route after a load.
-      if (saveData.version >= 2 && saveData.unitPaths && this.roundManager) {
-        for (const [unitId, path] of Object.entries(saveData.unitPaths)) {
-          const typedPath = path as Array<{ col: number; row: number }>;
+      // ── Unit GoTo paths ──
+      // Restore through the GoToManager (it mirrors into the TurnManager).
+      // A path for a unit that is not on the loaded board is dropped: the id
+      // could otherwise attach to a future unit that reuses it.
+      if (save.version >= 2 && save.unitPaths && this.roundManager) {
+        for (const [unitId, path] of Object.entries(save.unitPaths)) {
+          if (!liveUnitIds.has(unitId) || !Array.isArray(path)) continue;
+          const typedPath = path
+            .filter((step) => !!step && typeof step.col === 'number' && typeof step.row === 'number')
+            .map((step) => ({ col: step.col, row: step.row }));
           if (typedPath.length > 0) {
             if (this.goToManager) this.goToManager.setUnitPath(unitId, typedPath);
             else this.roundManager.setUnitPath(unitId, typedPath);
@@ -9839,94 +10201,265 @@ const occupiedLandmasses = new Set(
         }
       }
 
-      // ── Restore round number ──
-      if (saveData.version >= 2 && typeof saveData.roundNumber === 'number') {
-        // The round number is restored via the TurnManager
-        // It will be set when advanceTurn recalculates
+      // ── Turn state ──
+      const savedPhase = typeof save.phase === 'string' &&
+        (Object.values(TurnPhase) as string[]).includes(save.phase)
+        ? (save.phase as TurnPhase)
+        : null;
+      this.roundManager.restoreState({
+        roundNumber: finiteNumber(save.roundNumber, this.currentTurn),
+        currentPlayer: this.activePlayer,
+        currentPhase: savedPhase,
+      });
+
+      // ── Unit turn queue ──
+      // The queue is transient (rebuilt from live units), but the old ids must
+      // go before the new queue is built.
+      this.unitTurnQueue.reset();
+      this.unitTurnQueue.initializeQueue(this.activePlayer);
+
+      // ── Team coordinator, AI memories and production state ──
+      this.teamCoordinator.restoreState(save.teamCoordinator);
+      this.teamCoordinator.pruneRestoredReferences(liveUnitIds, cityIds);
+      this.aiManager.restoreState(save.ai);
+      this.aiManager.pruneRestoredReferences(this.units);
+      this.autoProduction.restoreState(save.autoProduction);
+      this.aiEconomicManager?.restoreState(save.aiEconomic);
+
+      // ── Nomads ──
+      // v6 keeps the whole tribe. Older saves have no tribe block and keep the
+      // documented behaviour: the map's tent flags and riders are removed.
+      if (save.version >= 6 && save.nomads) {
+        this.nomadManager.restoreState(save.nomads);
+      } else {
+        this.nomadManager.reset();
       }
 
-      // ── Restore the turn manager's round/player/phase ──
-      if (this.roundManager) {
-        this.roundManager.restoreState({
-          roundNumber: typeof saveData.roundNumber === 'number' ? saveData.roundNumber : this.currentTurn,
-          currentPlayer: this.activePlayer,
-          currentPhase: (saveData.phase as ReturnType<typeof this.roundManager.getPhase>) ?? null,
-        });
-      }
+      // ── Id counters ──
+      // After the final unit/city roster is known, so the live-id floor is
+      // correct even for a save that predates the counters.
+      this.restoreIdCounters(save.idCounters);
 
-      // ── Rebuild unit turn queue for the active player ──
-      // `initializeQueue` already fills the queue with every unit that has
-      // moves — the old extra `addUnit` loop added each one a second time.
-      if (this.unitTurnQueue) {
-        this.unitTurnQueue.initializeQueue(this.activePlayer);
-      }
-
-      // ── Restore the human fog-of-war onto the map ──
-      // The store's updateMap/updateVisibility keep `map.revealed` as the
-      // permanent explored overlay; without this a load produced a stale or
-      // fully-dark map (the reported "fog of war is not restored").
-      if (this.map) {
-        const humanCivId = typeof saveData.humanCivId === 'number'
-          ? saveData.humanCivId
-          : (this.civilizations.find((c) => c.isHuman) ?? this.civilizations[0])?.id;
-        const storage = humanCivId != null ? this.playerStorage.get(humanCivId) : undefined;
-        const mapWidth = this.map.width;
-        const mapHeight = this.map.height;
-        if (Array.isArray(saveData.humanVisibility) && Array.isArray(saveData.humanExplored)
-            && saveData.humanVisibility.length === mapWidth * mapHeight) {
-          this.map.visibility = saveData.humanVisibility.map(Boolean);
-          this.map.revealed = saveData.humanExplored.map(Boolean);
-        } else if (storage) {
-          // Older saves (or saves without the arrays): rebuild from storage.
-          const visibility: boolean[] = [];
-          const revealed: boolean[] = [];
-          for (let row = 0; row < mapHeight; row++) {
-            for (let col = 0; col < mapWidth; col++) {
-              const idx = row * mapWidth + col;
-              visibility.push(storage.visibility[idx] === true);
-              revealed.push(storage.explored[idx] === true);
-            }
+      // ── Human fog-of-war ──
+      // The store renders fog from the engine map's arrays, not from
+      // playerStorage. Prefer the saved overlay when its size matches the
+      // map; otherwise rebuild it with the map's real stride.
+      const humanCiv = this.civilizations.find((civ) => civ.isHuman);
+      const humanCivId = typeof save.humanCivId === 'number'
+        ? save.humanCivId
+        : humanCiv?.id ?? this.civilizations[0]?.id ?? null;
+      const humanStorage = humanCivId != null ? this.playerStorage.get(humanCivId) : undefined;
+      const mapWidth = this.map.width;
+      const mapHeight = this.map.height;
+      const mapSize = mapWidth * mapHeight;
+      if (
+        Array.isArray(save.humanVisibility) &&
+        Array.isArray(save.humanExplored) &&
+        save.humanVisibility.length === mapSize &&
+        save.humanExplored.length === mapSize
+      ) {
+        this.map.visibility = save.humanVisibility.map(Boolean);
+        this.map.revealed = save.humanExplored.map(Boolean);
+      } else if (humanStorage) {
+        const visibility: boolean[] = [];
+        const revealed: boolean[] = [];
+        for (let row = 0; row < mapHeight; row++) {
+          for (let col = 0; col < mapWidth; col++) {
+            const idx = row * mapWidth + col;
+            visibility.push(humanStorage.visibility[idx] === true);
+            revealed.push(humanStorage.explored[idx] === true);
           }
-          this.map.visibility = visibility;
-          this.map.revealed = revealed;
         }
+        this.map.visibility = visibility;
+        this.map.revealed = revealed;
+      } else {
+        this.map.visibility = new Array(mapSize).fill(false);
+        this.map.revealed = new Array(mapSize).fill(false);
       }
+
+      // ── Finalize ──
+      this.isInitialized = true;
+      // A finished game stays finished and frozen. A running game always
+      // resumes unpaused — the pause menu is a UI state, not game state.
+      this.isPaused = this.isGameOver;
 
       // ── Sync restored state to the Zustand store ──
       if (this.storeActions) {
-        this.storeActions.clearGameResult?.();
-        this.storeActions.updateMap(this.map);
-        this.storeActions.updateUnits([...this.units]);
-        this.storeActions.updateCities([...this.cities]);
-        this.storeActions.updateCivilizations([...this.civilizations]);
-        this.storeActions.updateTechnologies(this.technologies);
-        this.storeActions.updateGameState({
+        if (savedResult) this.storeActions.setGameResult?.(savedResult);
+        else this.storeActions.clearGameResult?.();
+        this.storeActions.updateMap?.(this.map);
+        this.storeActions.updateUnits?.([...this.units]);
+        this.storeActions.updateCities?.([...this.cities]);
+        this.storeActions.updateCivilizations?.([...this.civilizations]);
+        this.storeActions.updateTechnologies?.(this.technologies);
+        this.storeActions.updateSettings?.({ devMode: this.devMode });
+        const humanPlayerIds = Array.isArray(this.gameSettings.humanPlayerIds)
+          ? this.gameSettings.humanPlayerIds.filter((id): id is number => typeof id === 'number')
+          : humanCiv ? [humanCiv.id] : [0];
+        // In hotseat, the fog view follows the human whose turn it is; during
+        // an AI turn it stays on the saved human observer.
+        const viewPlayer = humanPlayerIds.includes(this.activePlayer)
+          ? this.activePlayer
+          : humanCivId ?? this.activePlayer;
+        this.storeActions.updateGameState?.({
           currentTurn: this.currentTurn,
           currentYear: this.currentYear,
           activePlayer: this.activePlayer,
+          humanPlayerIds,
+          viewPlayer,
           isLoading: false,
-          gamePhase: 'playing',
+          isGameStarted: true,
           mapGenerated: true,
+          gamePhase: this.isGameOver ? 'completed' : 'playing',
           selectedHex: null,
           selectedUnit: null,
           activeUnit: null,
           selectedCity: null,
-          gameResult: null,
-          winner: null,
+          gameResult: savedResult,
+          winner: savedResult?.outcome === 'victory' ? savedResult.civName : null,
         });
-        this.storeActions.updateVisibility();
+        this.storeActions.setGamePaused?.(this.isPaused);
+        this.storeActions.updateVisibility?.();
       }
 
-      console.log(`[GameEngine] Game loaded — Turn ${this.currentTurn}, Year ${this.currentYear}`);
+      console.log(`[GameEngine] Game loaded — Turn ${this.currentTurn}, Year ${this.currentYear}, version ${save.version}`);
 
       if (this.onStateChange) {
-        this.onStateChange('GAME_LOADED', { turn: this.currentTurn });
+        this.onStateChange('GAME_LOADED', {
+          turn: this.currentTurn,
+          gameOver: this.isGameOver,
+        });
       }
 
       return true;
     } catch (e) {
+      this.lastLoadError = e instanceof Error ? e.message : String(e);
       console.error('[GameEngine] Load failed:', e);
+      // Never leave a half-loaded engine. The previous game is gone either way
+      // (the load had already reset it), so report an empty, uninitialized
+      // engine rather than a mixture of both worlds.
+      this.resetForLoad();
+      if (this.storeActions) {
+        this.storeActions.clearGameResult?.();
+        this.storeActions.updateUnits?.([]);
+        this.storeActions.updateCities?.([]);
+        this.storeActions.updateCivilizations?.([]);
+        this.storeActions.updateTechnologies?.([]);
+        this.storeActions.updateGameState?.({
+          isLoading: false,
+          gamePhase: 'menu',
+          gameResult: null,
+          winner: null,
+        });
+        this.storeActions.setGamePaused?.(true);
+      }
       return false;
     }
   }
+
+  /**
+   * Clear every piece of per-game state before a load. This mirrors
+   * `newGame`/`restartCurrentGame` plus the managers that used to leak across
+   * a load (AI memories, production caches, team directives, nomads, tick
+   * deadlines, id counters).
+   */
+  private resetForLoad(): void {
+    this.isGameOver = true;
+    this.isInitialized = false;
+    this.isPaused = true;
+    this.map = null;
+    this.units = [];
+    this.cities = [];
+    this.civilizations = [];
+    this.technologies = [];
+    this.squareGrid = null;
+
+    this.playerStorage.clear();
+    this.unitLedger.clear();
+    this.countedDefeats.clear();
+    this.scoutMemory.clear();
+    this.scoutMemory.setCurrentRound(0);
+    this.diplomacyManager.reset();
+    this.teamManager.reset();
+    this.teamCoordinator.reset();
+    this.victoryManager.reset();
+    this.victoryManager.syncStoreActions(this.storeActions);
+    this.aiManager.reset();
+    this.autoProduction.reset();
+    this.aiEconomicManager?.reset();
+    this.barbarianManager.reset();
+    this.nomadManager.reset();
+    this.roundManager.reset();
+    this.unitTurnQueue.reset();
+    this.goToManager.reset();
+
+    this.clearTickDeadlines();
+    this.sdiEngagements.clear();
+    this.lastAutoEndSummary = null;
+    this.autoEndCheckCounter = 0;
+    this.commandSeqs.clear();
+    this.idCounters.clear();
+    this.unitIdCounters.clear();
+    this.cityIdCounters.clear();
+  }
+
+  /** Rebuild the `warWith` fallback sets from the authoritative diplomacy table. */
+  private rebuildWarWithFromDiplomacy(): void {
+    for (const civ of this.civilizations) civ.warWith = new Set<number>();
+    for (const rel of this.diplomacyManager.getAllRelations()) {
+      if (rel.status !== 'war') continue;
+      const a = this.civilizations.find((civ) => civ.id === rel.civA);
+      const b = this.civilizations.find((civ) => civ.id === rel.civB);
+      if (a) a.warWith?.add(rel.civB);
+      if (b) b.warWith?.add(rel.civA);
+    }
+  }
+
+  /**
+   * Engine-level invariants that the shared envelope cannot know: unique
+   * entity ids, a map whose tile count matches its dimensions, and at least
+   * one civilization.
+   */
+  private validateSaveStructure(save: SaveFileData): string | null {
+    if (!this.isMapShapeValid(save.map)) return 'map dimensions/tile count';
+    if (save.civilizations.length === 0) return 'no civilizations';
+
+    const unitIds = new Set<string>();
+    for (const raw of save.units) {
+      const id = (raw as { id?: unknown }).id;
+      if (typeof id !== 'string' || id.length === 0) return 'unit without an id';
+      if (unitIds.has(id)) return `duplicate unit id "${id}"`;
+      unitIds.add(id);
+    }
+
+    const cityIds = new Set<string>();
+    for (const raw of save.cities) {
+      const id = (raw as { id?: unknown }).id;
+      if (typeof id !== 'string' || id.length === 0) return 'city without an id';
+      if (cityIds.has(id)) return `duplicate city id "${id}"`;
+      cityIds.add(id);
+    }
+
+    const civIds = new Set<number>();
+    for (const raw of save.civilizations) {
+      const id = (raw as { id?: unknown }).id;
+      if (typeof id !== 'number' || !Number.isFinite(id)) return 'civilization without an id';
+      if (civIds.has(id)) return `duplicate civilization id "${id}"`;
+      civIds.add(id);
+    }
+    return null;
+  }
+
+  private isMapShapeValid(map: MapData): boolean {
+    return Boolean(
+      map &&
+      Number.isInteger(map.width) &&
+      Number.isInteger(map.height) &&
+      map.width > 0 &&
+      map.height > 0 &&
+      Array.isArray(map.tiles) &&
+      map.tiles.length === map.width * map.height,
+    );
+  }
+
 }

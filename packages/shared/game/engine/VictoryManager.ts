@@ -14,6 +14,8 @@ export class VictoryManager {
   private readonly gameEngine: GameEngine;
   private storeActions: GameActions | null;
   private gameAlreadyEnded: boolean;
+  /** The final result, kept on the manager so a finished game can be saved. */
+  private result: GameResult | null = null;
 
   constructor(gameEngine: GameEngine) {
     this.gameEngine = gameEngine;
@@ -32,6 +34,39 @@ export class VictoryManager {
   /** Reset internal state so a subsequent game can run fresh checks. */
   reset(): void {
     this.gameAlreadyEnded = false;
+    this.result = null;
+  }
+
+  // ── Save / load ─────────────────────────────────────────────────────────
+
+  /** The final result, or null while the game is still running. */
+  getResult(): GameResult | null {
+    return this.result;
+  }
+
+  /**
+   * Restore a finished game's result. A result implies the game already ended,
+   * which is exactly what `evaluateEndOfTurn` must see after a load — otherwise
+   * the next turn would evaluate a won game again.
+   */
+  restoreResult(result: GameResult | null | undefined): void {
+    if (!result || typeof result !== 'object') {
+      this.result = null;
+      return;
+    }
+    this.result = new GameResult({
+      outcome: result.outcome === 'defeat' ? 'defeat' : 'victory',
+      civilizationId: typeof result.civilizationId === 'number' ? result.civilizationId : 0,
+      civName: typeof result.civName === 'string' ? result.civName : '',
+      reason: result.reason === 'moonshot' || result.reason === 'domination' ? result.reason : 'elimination',
+      isHuman: result.isHuman === true,
+      timestamp: typeof result.timestamp === 'number' ? result.timestamp : Date.now(),
+      civilizationIds: Array.isArray(result.civilizationIds) ? [...result.civilizationIds] : undefined,
+      civNames: Array.isArray(result.civNames) ? [...result.civNames] : undefined,
+      teamId: typeof result.teamId === 'number' ? result.teamId : undefined,
+      teamName: typeof result.teamName === 'string' ? result.teamName : undefined,
+    });
+    this.gameAlreadyEnded = true;
   }
 
   /**
@@ -443,6 +478,7 @@ export class VictoryManager {
 
   private finalizeResult(result: GameResult): void {
     this.gameAlreadyEnded = true;
+    this.result = result;
     this.gameEngine.isGameOver = true;
 
     // Freeze the game engine so no AI, turn processing, or unit movement

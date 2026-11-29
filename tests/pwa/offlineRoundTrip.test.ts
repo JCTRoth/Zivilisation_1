@@ -74,7 +74,7 @@ describe('offline round trip', () => {
     // The file the player exports carries the current save version, and the
     // engine accepts it — the bug that made "Load Game" reject the app's
     // own saves.
-    expect(parsed.version).toBe(5);
+    expect(parsed.version).toBe(6);
 
     const store = createBrowserSaveStore({ factory: new IDBFactory(), storage: null, flushDelayMs: 0 });
     await store.hydrate();

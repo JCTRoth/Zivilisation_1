@@ -99,6 +99,11 @@ export class GoToManager {
     return this.unitPaths.get(unitId);
   }
 
+  /** Drop every path (new game / load). The TurnManager is reset separately. */
+  reset(): void {
+    this.unitPaths.clear();
+  }
+
   /**
    * Clear the path for a unit
    */

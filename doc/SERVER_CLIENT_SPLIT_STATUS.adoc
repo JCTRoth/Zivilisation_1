@@ -91,7 +91,7 @@ Path aliases: `@/*` → `packages/web/src/*`, `@shared/*` → `packages/shared/*
 
 === Follow-up: RNG state in saves
 
-* Save blobs now carry `rngState` and `disasterRngState` (still format version 5; older saves remain loadable). `loadGame` installs a stateful PRNG before restoring the saved position. DisasterManager exposes `getRngState`/`setRngState`.
+* Save blobs now carry `rngState` and `disasterRngState` (now format version 6; older saves remain loadable). `loadGame` installs a stateful PRNG before restoring the saved position. DisasterManager exposes `getRngState`/`setRngState`.
 * Test: save → draw 8 numbers → load → draw 8 numbers → identical.
 
 === Follow-up: authoritative server transport
@@ -134,7 +134,7 @@ Path aliases: `@/*` → `packages/web/src/*`, `@shared/*` → `packages/shared/*
 
 * `better-sqlite3` added to `@civ1/server`, with `@types/better-sqlite3` at the root.
 * `packages/server/src/persistence/`: `schema.ts` + `schema.sql` (DDL), `sqliteStore.ts` (`SqlitePersistence`, `SqliteSaveStore`), `roomRepository.ts` (rooms, seats, event outbox).
-* `saves` stores the opaque V5 blob plus indexed `version`, `rng_state` and `disaster_rng_state` columns; foreign keys and WAL mode are enabled.
+* `saves` stores the opaque V6 blob plus indexed `version`, `rng_state` and `disaster_rng_state` columns; foreign keys and WAL mode are enabled.
 * `RoomManager` takes an optional `SqlitePersistence`, persists room metadata, and `restoreAll()` rebuilds rooms after a process restart. `GameRoom.start()` loads an existing save instead of generating a new world; `stop()` flushes pending saves.
 * Autosave is debounced: `submit()` marks the room dirty and the tick loop flushes at most once every 50 ticks (~5 s). `flushSave()` is available for `/save`, shutdown and tests.
 * Tests (`tests/sqlitePersistence.test.ts`) cover blob/RNG columns, room/seat/outbox queries and a full restart: command state and the next six RNG draws are identical after restore.

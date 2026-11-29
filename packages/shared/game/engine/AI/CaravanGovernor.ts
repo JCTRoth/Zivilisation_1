@@ -2,7 +2,7 @@
 import type { City, Unit } from '../../../types/game';
 import type { MapTile } from '../GameEngine';
 import { Pathfinding } from '../Pathfinding';
-import { CaravanMemory } from './CaravanMemory';
+import { CaravanMemory, type CaravanMemoryState } from './CaravanMemory';
 import {
   CARAVAN_BLOCK_PATIENCE,
   CARAVAN_DISBAND_PATIENCE,
@@ -161,6 +161,14 @@ export interface CaravanLedger {
   aborted: number;
 }
 
+/** Plain-JSON snapshot of the governor (missions are keyed by live unit id). */
+export interface CaravanGovernorState {
+  missions: Array<[string, CaravanMission]>;
+  scoutsByCiv: Array<[number, string]>;
+  ledgers: Array<[number, CaravanLedger]>;
+  memory: CaravanMemoryState;
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // Governor
 // ───────────────────────────────────────────────────────────────────────────
@@ -194,8 +202,9 @@ export interface CaravanLedger {
  *     caravans per home city; the surplus (newest first) goes.
  *
  * All state lives here (missions, scout roles, the per-civ ledger), keyed by
- * unit id; the engine's unit objects are untouched, so nothing leaks into save
- * games.
+ * unit id; the engine's unit objects are untouched, so nothing is written onto
+ * a unit that the save serializer copies. The governor's own snapshot is
+ * persisted explicitly (v6) and pruned against the loaded roster.
  */
 export class CaravanGovernor {
   private missions = new Map<string, CaravanMission>();
@@ -242,6 +251,70 @@ export class CaravanGovernor {
     return [...this.missions.entries()]
       .filter(([, m]) => m.phase === 'outbound' || m.phase === 'delivering')
       .map(([id]) => id);
+  }
+
+  // ── Save / load ─────────────────────────────────────────────────────────
+
+  /** Plain-JSON snapshot for the game save. */
+  exportState(): CaravanGovernorState {
+    return {
+      missions: [...this.missions.entries()].map(([unitId, mission]) => [
+        unitId,
+        { ...mission, blacklisted: [...mission.blacklisted] },
+      ]),
+      scoutsByCiv: [...this.scoutsByCiv.entries()],
+      ledgers: [...this.ledgers.entries()].map(([civId, ledger]) => [civId, { ...ledger }]),
+      memory: this.memory.exportState(),
+    };
+  }
+
+  /** Restore a snapshot taken by {@link exportState}; malformed input clears. */
+  restoreState(state: CaravanGovernorState | null | undefined): void {
+    this.missions.clear();
+    this.scoutsByCiv.clear();
+    this.ledgers.clear();
+    if (!state || typeof state !== 'object') {
+      this.memory.restoreState(undefined);
+      return;
+    }
+    if (Array.isArray(state.missions)) {
+      for (const entry of state.missions) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [unitId, mission] = entry;
+        if (typeof unitId !== 'string' || !mission || typeof mission !== 'object') continue;
+        this.missions.set(unitId, {
+          ...mission,
+          blacklisted: Array.isArray(mission.blacklisted) ? [...mission.blacklisted] : [],
+        });
+      }
+    }
+    if (Array.isArray(state.scoutsByCiv)) {
+      for (const entry of state.scoutsByCiv) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [civId, unitId] = entry;
+        if (typeof civId === 'number' && typeof unitId === 'string') {
+          this.scoutsByCiv.set(civId, unitId);
+        }
+      }
+    }
+    if (Array.isArray(state.ledgers)) {
+      for (const entry of state.ledgers) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [civId, ledger] = entry;
+        if (typeof civId === 'number' && ledger && typeof ledger === 'object') {
+          this.ledgers.set(civId, { ...ledger, civId });
+        }
+      }
+    }
+    this.memory.restoreState(state.memory);
+  }
+
+  /** Drop all state (new game / failed load). */
+  reset(): void {
+    this.missions.clear();
+    this.scoutsByCiv.clear();
+    this.ledgers.clear();
+    this.memory.restoreState(undefined);
   }
 
   /**

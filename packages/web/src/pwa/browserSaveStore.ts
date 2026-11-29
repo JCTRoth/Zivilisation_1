@@ -107,9 +107,10 @@ function createLocalStorageCampaignStore(storage: Storage): CampaignStore {
         storage.setItem(id, json);
         storage.setItem(metaKey(id), JSON.stringify(meta));
       } catch (error) {
-        // A quota error must not take the game down; the campaign simply is
-        // not persisted.
+        // The caller (flush/writeCampaign) decides whether a failed tier is
+        // fatal. Swallowing it here made a quota failure look like a success.
         console.warn('[saveStore] localStorage write failed:', error);
+        throw error;
       }
     },
     async remove(id: string): Promise<void> {
@@ -210,7 +211,11 @@ export function createBrowserSaveStore(options: BrowserSaveStoreOptions = {}): B
     if (timer) return;
     timer = setTimeout(() => {
       timer = null;
-      void flushInternal();
+      // Autosave writes are best-effort: a transient failure must not become
+      // an unhandled rejection. A deliberate save awaits `flush()` instead.
+      void flushInternal().catch((error) => {
+        console.warn('[saveStore] autosave flush failed:', error);
+      });
     }, flushDelayMs);
   };
 
@@ -249,6 +254,11 @@ export function createBrowserSaveStore(options: BrowserSaveStoreOptions = {}): B
         // Put the key back so the next flush retries it.
         dirty.add(id);
       }
+    }
+    // A deliberate caller must learn that nothing reached the disk. Autosave
+    // flushes catch this and leave the key dirty for the next attempt.
+    if (dirty.size > 0) {
+      throw new Error(`could not persist ${dirty.size} campaign(s)`);
     }
   };
 
@@ -330,7 +340,11 @@ export function createBrowserSaveStore(options: BrowserSaveStoreOptions = {}): B
       } else {
         // A deliberate save must reach the disk *now*: the player may close
         // the tab immediately afterwards, and a pending write would be lost.
-        void flush();
+        // `set()` is synchronous by contract, so the failure is logged here;
+        // callers that need to report it await `writeCampaign()`/`flush()`.
+        void flush().catch((error) => {
+          console.warn(`[saveStore] save to "${key}" failed:`, error);
+        });
       }
     },
 
@@ -350,7 +364,8 @@ export function createBrowserSaveStore(options: BrowserSaveStoreOptions = {}): B
 
     async readCampaign(id: string): Promise<string | null> {
       await hydrate();
-      return backend.read(id);
+      // A save written but not yet flushed is newer than the disk copy.
+      return memory.get(id) ?? backend.read(id);
     },
 
     async writeCampaign(id: string, json: string, overrides: Partial<CampaignMeta> = {}): Promise<CampaignMeta> {
@@ -477,7 +492,9 @@ export function setBrowserSaveStore(store: BrowserSaveStore | null): void {
 export function installPageHideFlush(store: BrowserSaveStore = getBrowserSaveStore()): () => void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return () => undefined;
   const flush = () => {
-    void store.flush();
+    void store.flush().catch((error) => {
+      console.warn('[saveStore] page-hide flush failed:', error);
+    });
   };
   const onVisibility = () => {
     if (document.visibilityState === 'hidden') flush();

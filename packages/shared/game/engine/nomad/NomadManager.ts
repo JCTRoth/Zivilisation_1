@@ -34,9 +34,11 @@
  *     would commandeer the camp). Contact recording skips negative ids, no
  *     civ is at war with the camp, and the tribe's treasury, routes and
  *     city market all live here (there is no `civilizations[-2]` entry).
- *   * **Stateless across loads.** Nothing is persisted; a loaded game has no
- *     nomads (v1). The settlement TILE flag does persist — its food/denfense
- *     effects live in engine code that reads the map, not in this manager.
+ *   * **Persisted from v6.** The tribe's whole state (camps, road, treasury,
+ *     routes, offers, standing, stance) rides in the save. The settlement TILE
+ *     flag also persists on the map — its food/defense effects live in engine
+ *     code that reads the map, not in this manager. Saves written before v6
+ *     have no nomad block and still load with the old wipe.
  *   * **Single human seat only.**
  *   * **Fair by construction.** Half research cost (clan-adjusted), five
  *     times build cost for the riders who actually stand with you
@@ -186,7 +188,7 @@ export interface NomadHallState {
   campCivId: number | null;
 }
 
-interface NomadPending {
+export interface NomadPending {
   /** The technology the button promised (never re-rolled at resolve time). */
   tech?: string;
   /** The gold the button promised. */
@@ -250,6 +252,94 @@ export interface NomadCamp {
   foodAllowance?: number;
 }
 
+/** A camp-built bazaar walking to a partner city (consumed on delivery). */
+export interface NomadCaravan {
+  unitId: string;
+  targetCityId: string;
+  /** Rounds without a single successful step (a lost caravan aborts). */
+  blockedRounds: number;
+  /** Rounds since the camp built it (hard transit cap). */
+  ageRounds: number;
+}
+
+/** A camp that struck tents and is riding to the next court. */
+export interface NomadRoadLeg {
+  targetCivId: number;
+  /** When a RIDERLESS leg re-forms by the spell; marching legs ignore it. */
+  arriveAt: number;
+  /** The riders doing the riding — empty for a spell leg. */
+  unitIds: string[];
+  /** A promised return to the human court: it never re-routes away. */
+  promised: boolean;
+  /** No-progress bookkeeping (a bay, a wall, an island → pick another court). */
+  bestDist: number;
+  sinceProgress: number;
+}
+
+/** A settled camp living beside a host city. */
+export interface NomadSettlementSpot {
+  col: number;
+  row: number;
+  cityId: string;
+  /** The wanderers the camp produced since it moved in. */
+  unitIds: string[];
+  /** Host troops the camp gifted as guards when the settlement was agreed. */
+  guardUnitIds: string[];
+  lastMusterRound: number;
+}
+
+/** Plain-JSON snapshot of the whole tribe (v6). */
+export interface NomadManagerState {
+  clan: NomadClan | null;
+  standing: NomadStanding;
+  refusals: number;
+  visitCount: number;
+  settled: boolean;
+  hired: boolean;
+  angrySince: number;
+  raidCooldowns: Array<[string, number]>;
+  treasury: number;
+  routes: Array<{ partnerCityId: string; partnerCivId: number }>;
+  ownedCityIds: string[];
+  refusedCityIds: string[];
+  lastCaravanBuildRound: number;
+  lastCityOfferRound: number;
+  lastBribeRound: number;
+  lastMusterRound: number;
+  lastMoneyRequestRound: number;
+  lastKnowledgeRound: number;
+  musteredIds: string[];
+  caravans: NomadCaravan[];
+  camps: NomadCamp[];
+  road: NomadRoadLeg[];
+  lastTargetCivId: number;
+  hireCost: number;
+  departed: boolean;
+  playerHired: boolean;
+  groupSold: boolean;
+  liveChoices: AudienceChoice[] | null;
+  /** Index into `camps`, or -1 when no camp owns the open audience. */
+  openCampIndex: number;
+  settlementSpots: NomadSettlementSpot[];
+  liveParley: 'first' | 'second' | 'city' | 'request' | null;
+  lastEmitRound: number;
+  parleyAnswered: boolean;
+  lastRound: number;
+  pending: NomadPending | null;
+  settleRolled: boolean;
+  aiStance: NomadStance;
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+}
+
+function finiteNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
 /** A fresh camp at `targetCivId`, with nothing tabled yet. */
 const newCamp = (col: number, row: number, targetCivId: number, round: number): NomadCamp => ({
   col,
@@ -304,14 +394,7 @@ export class NomadManager {
   /** Soldiers the camp mustered itself (the spawn horde does not count). */
   private readonly musteredIds: string[] = [];
   /** Caravans en route to a partner city (consumed on delivery, Civ1 rule). */
-  private readonly caravans: Array<{
-    unitId: string;
-    targetCityId: string;
-    /** Rounds without a single successful step (a lost caravan aborts). */
-    blockedRounds: number;
-    /** Rounds since the camp built it (hard transit cap). */
-    ageRounds: number;
-  }> = [];
+  private readonly caravans: NomadCaravan[] = [];
 
   // ── The tribe's camps — one visit each ────────────────────────────────
   /**
@@ -329,18 +412,7 @@ export class NomadManager {
    * (`raiseArrivedCamps`) — which is exactly why a tribe that still HAS
    * another camp never vanishes from the world.
    */
-  private readonly road: Array<{
-    targetCivId: number;
-    /** When a RIDERLESS leg re-forms by the spell; marching legs ignore it. */
-    arriveAt: number;
-    /** The riders doing the riding — empty for a spell leg. */
-    unitIds: string[];
-    /** A promised return to the human court: it never re-routes away. */
-    promised: boolean;
-    /** No-progress bookkeeping (a bay, a wall, an island → pick another court). */
-    bestDist: number;
-    sinceProgress: number;
-  }> = [];
+  private readonly road: NomadRoadLeg[] = [];
   /** The court the tribe was last at — what "no camp right now" reports. */
   private lastTargetCivId = 0;
   /** The door's price: the riders who STAND WITH YOU, never the whole tribe. */
@@ -365,16 +437,7 @@ export class NomadManager {
   private openCamp: NomadCamp | null = null;
 
   // ── Settled camps — the nomads living beside a city ───────────────────
-  private settlementSpots: Array<{
-    col: number;
-    row: number;
-    cityId: string;
-    /** The wanderers the camp produced since it moved in. */
-    unitIds: string[];
-    /** Host troops the camp gifted as guards when the settlement was agreed. */
-    guardUnitIds: string[];
-    lastMusterRound: number;
-  }> = [];
+  private settlementSpots: NomadSettlementSpot[] = [];
 
   // ── The audience currently on the table — one at a time, tribe-level ──
   private liveParley: 'first' | 'second' | 'city' | 'request' | null = null;
@@ -533,8 +596,12 @@ export class NomadManager {
     };
   }
 
-  /** Drop all state (new game / load): v1 nomads never survive a save. */
-  reset(): void {
+  /**
+   * Clear the manager's own fields without touching the world. Used by both
+   * `reset()` (new game / pre-v6 save) and `restoreState()` (v6 save), where
+   * the loaded map and units must stay exactly as they are.
+   */
+  private clearState(): void {
     this.clan = null;
     this.standing = 'neutral';
     this.refusals = 0;
@@ -572,15 +639,21 @@ export class NomadManager {
     this.lastRound = 0;
     this.pending = null;
     this.settleRolled = false;
+  }
 
-    // THE NOMADS NEVER SURVIVE A SAVE — the rule, applied to what a save
-    // actually carries. A restored map still holds their PITCH beside tents
-    // that no longer exist, and their RIDERS and BAZAARS with no camp, no
-    // road and no settlement spot behind them: nothing would ever move them
-    // again (frozen in place for the rest of the game, and always drawn
-    // through the fog, so the player would watch them stand there forever).
-    // Put them back in the box with the rest of the tribe. The settlement's
-    // DEFENDERS are the player's own units and stay where they were paid for.
+  /**
+   * Drop the tribe AND its footprint (new game, or a v1–v5 save).
+   *
+   * Pre-v6 saves have no nomad state: a restored map still holds their PITCH
+   * beside tents that no longer exist, and their RIDERS and BAZAARS with no
+   * camp, no road and no settlement spot behind them. Put them back in the box
+   * with the rest of the tribe. The settlement's DEFENDERS are the player's
+   * own units and stay where they were paid for. v6 uses `restoreState()`
+   * instead and keeps every tent and rider.
+   */
+  reset(): void {
+    this.clearState();
+
     for (const tile of this.gameEngine.map?.tiles ?? []) {
       if (tile.nomadTent) {
         tile.nomadTent = false;
@@ -590,6 +663,251 @@ export class NomadManager {
     this.gameEngine.units = (this.gameEngine.units ?? []).filter(
       (u) => u.civilizationId !== NOMAD_CIV_ID,
     );
+  }
+
+  // ── Save / load ─────────────────────────────────────────────────────────
+
+  /** Plain-JSON snapshot of the whole tribe. */
+  exportState(): NomadManagerState {
+    const openCampIndex = this.openCamp ? this.camps.indexOf(this.openCamp) : -1;
+    return {
+      clan: this.clan ? { ...this.clan } : null,
+      standing: this.standing,
+      refusals: this.refusals,
+      visitCount: this.visitCount,
+      settled: this.settled,
+      hired: this.hired,
+      angrySince: this.angrySince,
+      raidCooldowns: [...this.raidCooldowns.entries()],
+      treasury: this.treasury,
+      routes: this.routes.map((route) => ({ ...route })),
+      ownedCityIds: [...this.ownedCityIds],
+      refusedCityIds: [...this.refusedCityIds],
+      lastCaravanBuildRound: this.lastCaravanBuildRound,
+      lastCityOfferRound: this.lastCityOfferRound,
+      lastBribeRound: this.lastBribeRound,
+      lastMusterRound: this.lastMusterRound,
+      lastMoneyRequestRound: this.lastMoneyRequestRound,
+      lastKnowledgeRound: this.lastKnowledgeRound,
+      musteredIds: [...this.musteredIds],
+      caravans: this.caravans.map((caravan) => ({ ...caravan })),
+      camps: this.camps.map((camp) => ({
+        ...camp,
+        unitIds: [...camp.unitIds],
+        tent: camp.tent ? { ...camp.tent } : null,
+      })),
+      road: this.road.map((leg) => ({ ...leg, unitIds: [...leg.unitIds] })),
+      lastTargetCivId: this.lastTargetCivId,
+      hireCost: this.hireCost,
+      departed: this.departed,
+      playerHired: this.playerHired,
+      groupSold: this.groupSold,
+      liveChoices: this.liveChoices
+        ? this.liveChoices.map((choice) => ({
+            ...choice,
+            labelParams: choice.labelParams ? { ...choice.labelParams } : undefined,
+            detailParams: choice.detailParams ? { ...choice.detailParams } : undefined,
+          }))
+        : null,
+      openCampIndex,
+      settlementSpots: this.settlementSpots.map((spot) => ({
+        ...spot,
+        unitIds: [...spot.unitIds],
+        guardUnitIds: [...spot.guardUnitIds],
+      })),
+      liveParley: this.liveParley,
+      lastEmitRound: this.lastEmitRound,
+      parleyAnswered: this.parleyAnswered,
+      lastRound: this.lastRound,
+      pending: this.pending
+        ? {
+            ...this.pending,
+            settle: this.pending.settle ? { ...this.pending.settle } : undefined,
+          }
+        : null,
+      settleRolled: this.settleRolled,
+      aiStance: this.ai.currentStance,
+    };
+  }
+
+  /**
+   * Restore the tribe from a v6 snapshot. Runs after the map, units and cities
+   * are in place, and prunes every reference whose target did not survive the
+   * save (a razed city, a dead rider, a caravan with no bazaar).
+   */
+  restoreState(state: NomadManagerState | null | undefined): void {
+    this.clearState();
+    if (!state || typeof state !== 'object') return;
+
+    const cities = this.gameEngine.cities ?? [];
+    const units = this.gameEngine.units ?? [];
+    const cityIds = new Set(cities.map((city) => city.id));
+    const liveUnitIds = new Set(units.map((unit) => unit.id));
+
+    if (state.clan && typeof state.clan === 'object' && typeof state.clan.id === 'string') {
+      this.clan = { ...state.clan };
+    }
+    if (state.standing === 'neutral' || state.standing === 'friendly' || state.standing === 'angry') {
+      this.standing = state.standing;
+    }
+    this.refusals = finiteNumber(state.refusals, 0);
+    this.visitCount = finiteNumber(state.visitCount, 0);
+    this.settled = state.settled === true;
+    this.hired = state.hired === true;
+    this.angrySince = finiteNumber(state.angrySince, -1);
+    this.treasury = finiteNumber(state.treasury, NOMAD_START_GOLD);
+    this.lastCaravanBuildRound = finiteNumber(state.lastCaravanBuildRound, -1);
+    this.lastCityOfferRound = finiteNumber(state.lastCityOfferRound, -1);
+    this.lastBribeRound = finiteNumber(state.lastBribeRound, -1);
+    this.lastMusterRound = finiteNumber(state.lastMusterRound, -1);
+    this.lastMoneyRequestRound = finiteNumber(state.lastMoneyRequestRound, -1);
+    this.lastKnowledgeRound = finiteNumber(state.lastKnowledgeRound, -1);
+    this.lastTargetCivId = finiteNumber(state.lastTargetCivId, 0);
+    this.hireCost = finiteNumber(state.hireCost, 0);
+    this.departed = state.departed === true;
+    this.playerHired = state.playerHired === true;
+    this.groupSold = state.groupSold === true;
+    this.lastEmitRound = finiteNumber(state.lastEmitRound, -1);
+    this.lastRound = finiteNumber(state.lastRound, 0);
+    this.parleyAnswered = state.parleyAnswered === true;
+    this.settleRolled = state.settleRolled === true;
+
+    if (Array.isArray(state.raidCooldowns)) {
+      for (const entry of state.raidCooldowns) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [key, value] = entry;
+        if (typeof key === 'string' && typeof value === 'number') {
+          this.raidCooldowns.set(key, value);
+        }
+      }
+    }
+
+    if (Array.isArray(state.routes)) {
+      for (const route of state.routes) {
+        if (!route || typeof route !== 'object') continue;
+        if (typeof route.partnerCityId !== 'string' || !cityIds.has(route.partnerCityId)) continue;
+        this.routes.push({
+          partnerCityId: route.partnerCityId,
+          partnerCivId: finiteNumber(route.partnerCivId, 0),
+        });
+      }
+    }
+    if (Array.isArray(state.ownedCityIds)) {
+      this.ownedCityIds.push(
+        ...state.ownedCityIds.filter(
+          (cityId): cityId is string => typeof cityId === 'string' && cityIds.has(cityId),
+        ),
+      );
+    }
+    if (Array.isArray(state.refusedCityIds)) {
+      for (const cityId of state.refusedCityIds) {
+        if (typeof cityId === 'string') this.refusedCityIds.add(cityId);
+      }
+    }
+    if (Array.isArray(state.musteredIds)) {
+      this.musteredIds.push(
+        ...state.musteredIds.filter(
+          (unitId): unitId is string => typeof unitId === 'string' && liveUnitIds.has(unitId),
+        ),
+      );
+    }
+
+    if (Array.isArray(state.caravans)) {
+      for (const caravan of state.caravans) {
+        if (!caravan || typeof caravan !== 'object') continue;
+        if (typeof caravan.unitId !== 'string' || !liveUnitIds.has(caravan.unitId)) continue;
+        if (typeof caravan.targetCityId !== 'string' || !cityIds.has(caravan.targetCityId)) continue;
+        this.caravans.push({
+          unitId: caravan.unitId,
+          targetCityId: caravan.targetCityId,
+          blockedRounds: finiteNumber(caravan.blockedRounds, 0),
+          ageRounds: finiteNumber(caravan.ageRounds, 0),
+        });
+      }
+    }
+
+    if (Array.isArray(state.camps)) {
+      for (const camp of state.camps) {
+        if (!camp || typeof camp !== 'object') continue;
+        if (typeof camp.col !== 'number' || typeof camp.row !== 'number') continue;
+        this.camps.push({
+          col: camp.col,
+          row: camp.row,
+          unitIds: stringArray(camp.unitIds).filter((unitId) => liveUnitIds.has(unitId)),
+          targetCivId: finiteNumber(camp.targetCivId, 0),
+          spawnedRound: finiteNumber(camp.spawnedRound, this.lastRound),
+          departAt: typeof camp.departAt === 'number' ? camp.departAt : null,
+          parleyEmitted: camp.parleyEmitted === true,
+          parleyDone: camp.parleyDone === true,
+          secondEmitted: camp.secondEmitted === true,
+          parleyEmittedRound: finiteNumber(camp.parleyEmittedRound, -1),
+          parleyResolvedRound: finiteNumber(camp.parleyResolvedRound, -1),
+          tent: camp.tent && typeof camp.tent.col === 'number' && typeof camp.tent.row === 'number'
+            ? { col: camp.tent.col, row: camp.tent.row }
+            : null,
+          stays: camp.stays === true,
+          foodAllowance: typeof camp.foodAllowance === 'number' ? camp.foodAllowance : undefined,
+        });
+      }
+    }
+    if (Array.isArray(state.road)) {
+      for (const leg of state.road) {
+        if (!leg || typeof leg !== 'object') continue;
+        this.road.push({
+          targetCivId: finiteNumber(leg.targetCivId, 0),
+          arriveAt: finiteNumber(leg.arriveAt, 0),
+          unitIds: stringArray(leg.unitIds).filter((unitId) => liveUnitIds.has(unitId)),
+          promised: leg.promised === true,
+          bestDist: finiteNumber(leg.bestDist, 0),
+          sinceProgress: finiteNumber(leg.sinceProgress, 0),
+        });
+      }
+    }
+    if (Array.isArray(state.settlementSpots)) {
+      for (const spot of state.settlementSpots) {
+        if (!spot || typeof spot !== 'object') continue;
+        if (typeof spot.cityId !== 'string' || !cityIds.has(spot.cityId)) continue;
+        this.settlementSpots.push({
+          col: finiteNumber(spot.col, 0),
+          row: finiteNumber(spot.row, 0),
+          cityId: spot.cityId,
+          unitIds: stringArray(spot.unitIds).filter((unitId) => liveUnitIds.has(unitId)),
+          guardUnitIds: stringArray(spot.guardUnitIds).filter((unitId) => liveUnitIds.has(unitId)),
+          lastMusterRound: finiteNumber(spot.lastMusterRound, 0),
+        });
+      }
+    }
+
+    if (
+      state.liveParley === 'first' ||
+      state.liveParley === 'second' ||
+      state.liveParley === 'city' ||
+      state.liveParley === 'request'
+    ) {
+      this.liveParley = state.liveParley;
+    }
+    if (Array.isArray(state.liveChoices)) {
+      this.liveChoices = state.liveChoices
+        .filter((choice): choice is AudienceChoice => !!choice && typeof choice === 'object')
+        .map((choice) => ({
+          ...choice,
+          labelParams: choice.labelParams ? { ...choice.labelParams } : undefined,
+          detailParams: choice.detailParams ? { ...choice.detailParams } : undefined,
+        }));
+    }
+    if (state.pending && typeof state.pending === 'object') {
+      this.pending = {
+        ...state.pending,
+        settle: state.pending.settle ? { ...state.pending.settle } : undefined,
+      };
+    }
+
+    const openCampIndex = finiteNumber(state.openCampIndex, -1);
+    this.openCamp = openCampIndex >= 0 && openCampIndex < this.camps.length
+      ? this.camps[openCampIndex]
+      : null;
+
+    this.ai.restoreState({ stance: state.aiStance });
   }
 
   // ── The per-round state machine ───────────────────────────────────────

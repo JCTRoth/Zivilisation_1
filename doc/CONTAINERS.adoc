@@ -281,7 +281,7 @@ link:K3S_COMPLETION_PLAN.adoc[the plan], P2-14.
 
 |`GET /rooms/:id/state?token=…`
 |—
-|Full V5 save blob for a client mirror.
+|Full V6 save blob for a client mirror.
 
 |`POST /rooms/:id/save`, `POST /rooms/:id/load`
 |—
@@ -316,7 +316,7 @@ replica hydrates a room from the shared store on first use.
   `5433` (5432 is often already taken).
 * Schema: created by the server on first start; versioned migrations are
   recorded in a `migrations` table and applied once.
-* What lives inside: `rooms`, `seats`, `saves` (the V5 blob plus indexed
+* What lives inside: `rooms`, `seats`, `saves` (the V6 blob plus indexed
   `version`, `rng_state`, `disaster_rng_state`), `event_outbox`,
   `migrations`.
 * Postgres is the single writer. It is *not* replicated; see

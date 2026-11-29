@@ -85,6 +85,18 @@ export class NomadAI {
     this.stance = 'roads';
   }
 
+  /** Plain-JSON snapshot (the stance is the brain's only state). */
+  exportState(): { stance: NomadStance } {
+    return { stance: this.stance };
+  }
+
+  /** Restore a snapshot taken by {@link exportState}. */
+  restoreState(state: { stance?: string } | null | undefined): void {
+    this.stance = state && typeof state.stance === 'string' && isNomadStance(state.stance)
+      ? state.stance
+      : 'roads';
+  }
+
   /**
    * Re-score the world when a review is due — every
    * `NOMAD_STRATEGY_REVIEW_ROUNDS` rounds, or at once the moment the tribe

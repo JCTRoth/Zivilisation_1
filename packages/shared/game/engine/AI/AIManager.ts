@@ -23,7 +23,7 @@ import { NOMAD_CIV_ID } from '../../../data/NomadConstants';
 import { TECHNOLOGIES_DATA } from '../../../data/TechnologyData';
 import { caravanRelevanceForCiv } from './CaravanEconomics';
 import { planCaravansForCiv, type CaravanCoordinatorWorld } from './CaravanCoordinator';
-import { CaravanGovernor } from './CaravanGovernor';
+import { CaravanGovernor, type CaravanGovernorState } from './CaravanGovernor';
 import { SettlementEvaluator, MIN_CITY_CENTER_DISTANCE } from '../SettlementEvaluator';
 import { Pathfinding } from '../Pathfinding';
 import { AIStrategySelector } from './AIStrategySelector';
@@ -77,7 +77,7 @@ import {
   scoreNavalTarget,
   type NavalTargetClass,
 } from './NavalDoctrine';
-import { NavalPatrolMemory } from './NavalPatrolMemory';
+import { NavalPatrolMemory, type NavalPatrolMemoryState } from './NavalPatrolMemory';
 import {
   scoreNuclearTarget,
 } from './NuclearDoctrine';
@@ -415,6 +415,23 @@ const BLOCKADE_UNITS_PER_CITY = 2;
 /** An enemy city worth starving has to actually depend on its fields. */
 const BLOCKADE_MIN_FOOD = 2;
 
+/**
+ * Plain-JSON snapshot of the engine-level AI memories. These live outside
+ * `playerStorage.turnData` (which already carries the per-civ `AIState`), so
+ * without this the caravan/naval/settler memories leaked across a load.
+ */
+export interface AIManagerState {
+  caravanGovernor: CaravanGovernorState;
+  navalMemories: Array<[number, NavalPatrolMemoryState]>;
+  navalReachCache: { round: number; entries: Array<[string, boolean]> };
+  caravanAssignments: Array<[string, { targetCol: number; targetRow: number }]>;
+  caravanSurplus: string[];
+  caravanCoordinatorRound: Array<[number, number]>;
+  researchChosenByAI: Array<[number, string]>;
+  caravanProducerCities: Array<[number, string[]]>;
+  recentTradeVisit: Array<[number, number]>;
+}
+
 export class AIManager {
   private gameEngine: GameEngine;
   /**
@@ -502,14 +519,161 @@ export class AIManager {
 
   /**
    * Round each counterpart was last offered a trade visit, so a unit standing
-   * beside the same wall all game does not ask every single turn. Not saved:
-   * this is a pacing guard, not world state, and a missed round only means the
-   * next visit comes one turn later.
+   * beside the same wall all game does not ask every single turn. Saved in v6
+   * with the rest of the AI memory: a missed round would only mean the next
+   * visit comes one turn later, but restoring it keeps pacing stable.
    */
   private recentTradeVisit = new Map<number, number>();
 
   constructor(gameEngine: GameEngine) {
     this.gameEngine = gameEngine;
+  }
+
+  // ── Save / load ─────────────────────────────────────────────────────────
+
+  /** Plain-JSON snapshot of every engine-level AI memory. */
+  exportState(): AIManagerState {
+    return {
+      caravanGovernor: this.caravanGovernor.exportState(),
+      navalMemories: [...this.navalMemories.entries()].map(
+        ([civId, memory]) => [civId, memory.exportState()],
+      ),
+      navalReachCache: {
+        round: this.navalReachCache.round,
+        entries: [...this.navalReachCache.entries.entries()],
+      },
+      caravanAssignments: [...this.caravanAssignments.entries()].map(
+        ([unitId, target]) => [unitId, { ...target }],
+      ),
+      caravanSurplus: [...this.caravanSurplus],
+      caravanCoordinatorRound: [...this.caravanCoordinatorRound.entries()],
+      researchChosenByAI: [...this.researchChosenByAI.entries()],
+      caravanProducerCities: [...this.caravanProducerCities.entries()].map(
+        ([civId, cityIds]) => [civId, [...cityIds]],
+      ),
+      recentTradeVisit: [...this.recentTradeVisit.entries()],
+    };
+  }
+
+  /**
+   * Restore a snapshot taken by {@link exportState}. The form is defensive:
+   * saves written before v6 have no `ai` block at all and simply start empty.
+   */
+  restoreState(state: AIManagerState | null | undefined): void {
+    this.reset();
+    if (!state || typeof state !== 'object') return;
+
+    this.caravanGovernor.restoreState(state.caravanGovernor);
+
+    if (Array.isArray(state.navalMemories)) {
+      for (const entry of state.navalMemories) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [civId, snapshot] = entry;
+        if (typeof civId !== 'number') continue;
+        const memory = new NavalPatrolMemory();
+        memory.restoreState(snapshot);
+        this.navalMemories.set(civId, memory);
+      }
+    }
+
+    const cache = state.navalReachCache;
+    if (cache && typeof cache === 'object') {
+      if (typeof cache.round === 'number') this.navalReachCache.round = cache.round;
+      if (Array.isArray(cache.entries)) {
+        for (const entry of cache.entries) {
+          if (!Array.isArray(entry) || entry.length !== 2) continue;
+          const [key, value] = entry;
+          if (typeof key === 'string' && typeof value === 'boolean') {
+            this.navalReachCache.entries.set(key, value);
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(state.caravanAssignments)) {
+      for (const entry of state.caravanAssignments) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [unitId, target] = entry;
+        if (typeof unitId !== 'string' || !target || typeof target !== 'object') continue;
+        this.caravanAssignments.set(unitId, {
+          targetCol: target.targetCol,
+          targetRow: target.targetRow,
+        });
+      }
+    }
+    if (Array.isArray(state.caravanSurplus)) {
+      this.caravanSurplus = new Set(
+        state.caravanSurplus.filter((unitId): unitId is string => typeof unitId === 'string'),
+      );
+    }
+    if (Array.isArray(state.caravanCoordinatorRound)) {
+      for (const entry of state.caravanCoordinatorRound) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [civId, round] = entry;
+        if (typeof civId === 'number' && typeof round === 'number') {
+          this.caravanCoordinatorRound.set(civId, round);
+        }
+      }
+    }
+    if (Array.isArray(state.researchChosenByAI)) {
+      for (const entry of state.researchChosenByAI) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [civId, techId] = entry;
+        if (typeof civId === 'number' && typeof techId === 'string') {
+          this.researchChosenByAI.set(civId, techId);
+        }
+      }
+    }
+    if (Array.isArray(state.caravanProducerCities)) {
+      for (const entry of state.caravanProducerCities) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [civId, cityIds] = entry;
+        if (typeof civId !== 'number' || !Array.isArray(cityIds)) continue;
+        this.caravanProducerCities.set(
+          civId,
+          cityIds.filter((cityId): cityId is string => typeof cityId === 'string'),
+        );
+      }
+    }
+    if (Array.isArray(state.recentTradeVisit)) {
+      for (const entry of state.recentTradeVisit) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [civId, round] = entry;
+        if (typeof civId === 'number' && typeof round === 'number') {
+          this.recentTradeVisit.set(civId, round);
+        }
+      }
+    }
+  }
+
+  /** Drop every memory (new game / failed load). */
+  reset(): void {
+    this.caravanGovernor.reset();
+    this.navalMemories.clear();
+    this.navalReachCache = { round: -1, entries: new Map() };
+    this.caravanAssignments.clear();
+    this.caravanSurplus = new Set();
+    this.caravanCoordinatorRound.clear();
+    this.researchChosenByAI.clear();
+    this.caravanProducerCities.clear();
+    this.recentTradeVisit.clear();
+  }
+
+  /**
+   * Drop memories that point at units which no longer exist. A mission for a
+   * unit id that is not on the loaded board would otherwise attach itself to a
+   * future unit that happens to reuse the id (the pre-v6 scheme did reuse ids,
+   * and hand-edited saves still can).
+   */
+  pruneRestoredReferences(units: Unit[]): void {
+    this.caravanGovernor.pruneMissing(units);
+    const live = new Set(units.map((unit) => unit.id));
+    for (const unitId of [...this.caravanAssignments.keys()]) {
+      if (!live.has(unitId)) this.caravanAssignments.delete(unitId);
+    }
+    for (const unitId of [...this.caravanSurplus]) {
+      if (!live.has(unitId)) this.caravanSurplus.delete(unitId);
+    }
   }
 
   /**
@@ -885,6 +1049,13 @@ export class AIManager {
       console.warn(`[AI] runAITurn: Skipping civilization ${civilizationId} - game is paused`);
       return;
     }
+    // A load replaces the whole world. Any await below can straddle that
+    // replacement, so this turn captures the generation it belongs to and
+    // stops the moment a newer load begins.
+    // Harnesses replace the engine with a partial test double; a missing
+    // epoch must mean "no load can happen here", not a crash.
+    const loadEpoch = this.gameEngine.getLoadEpoch?.() ?? 0;
+    const loadChanged = () => (this.gameEngine.getLoadEpoch?.() ?? 0) !== loadEpoch;
     debugLog(`[AI] 🤖 Starting AI turn for civilization ${civilizationId} (${civ.name})`);
     this.gameEngine.log('ai', `🤖 AI turn start — ${civ.name} (civ ${civilizationId})`, { civilizationId, action: 'turn_start', strategy: civ.productionProfile ?? 'balanced_growth' });
 
@@ -908,6 +1079,10 @@ export class AIManager {
     }
     if (this.gameEngine.isPaused) {
       console.warn(`[AI] runAITurn: Game paused during AI start delay — aborting AI turn for civ ${civilizationId}`);
+      return;
+    }
+    if (loadChanged()) {
+      debugLog(`[AI] runAITurn: A save was loaded during the start delay — aborting stale AI turn for civ ${civilizationId}`);
       return;
     }
 
@@ -1228,12 +1403,20 @@ export class AIManager {
         console.warn(`[AI] runAITurn: Game paused mid-turn — stopping AI for civ ${civilizationId}`);
         return;
       }
+      if (loadChanged()) {
+        debugLog(`[AI] runAITurn: A save was loaded mid-turn — stopping stale AI for civ ${civilizationId}`);
+        return;
+      }
 
       // Let the previous unit's visible movement/animation finish before acting
       // with this one, so the player can actually see what the AI is doing.
       // A no-op when animations are disabled and bounded so it can never stall
       // (or time out) the AI turn.
       await this.gameEngine.runtime.awaitPendingAnimations();
+      if (loadChanged()) {
+        debugLog(`[AI] runAITurn: A save was loaded during an animation — stopping stale AI for civ ${civilizationId}`);
+        return;
+      }
 
       // Check if any sleeping/fortified human units spotted enemies.
       // If so, pause the AI turn to alert the player.
@@ -1243,6 +1426,10 @@ export class AIManager {
         // scenario there is nobody to see it and the pause is pure dead time.
         if (!isAutoScenario(this.gameEngine.gameSettings?.mapType)) {
           await this.gameEngine.sleep(1500);
+          if (loadChanged()) {
+            debugLog(`[AI] runAITurn: A save was loaded during the danger pause — stopping stale AI for civ ${civilizationId}`);
+            return;
+          }
         }
         // Resume after brief pause — player can react on their turn
       }
@@ -2258,6 +2445,10 @@ export class AIManager {
         const moveDelay = this.gameEngine.getAIMoveDelay?.() ?? 0;
         if (moveDelay > 0) {
           await this.gameEngine.sleep(moveDelay);
+          if (loadChanged()) {
+            debugLog(`[AI] runAITurn: A save was loaded during a move animation — stopping stale AI for civ ${civilizationId}`);
+            return;
+          }
         }
       }
       debugLog(`[AI] Finished processing unit ${unit.id}, final moves remaining: ${unit.movesRemaining}`);
@@ -2267,6 +2458,11 @@ export class AIManager {
     // Emit event to clear highlights (UI decides how to handle)
     if (this.gameEngine.onStateChange) {
       this.gameEngine.onStateChange('AI_CLEAR_HIGHLIGHTS', { civilizationId });
+    }
+
+    if (loadChanged()) {
+      debugLog(`[AI] runAITurn: A save was loaded before auto-production — stopping stale AI for civ ${civilizationId}`);
+      return;
     }
 
     // Process auto-production for AI cities

@@ -44,7 +44,7 @@ link:doc/OFFLINE_PWA_PLAN.adoc[Offline Play & PWA — Implementation Plan].
   for authoritative rooms. Offline play therefore needs no second copy of the
   game and no second build — `npm run build` produces one artifact that is
   served online and installed offline.
-* **One save format.** The V5 save blob is what the browser stores, what the
+* **One save format.** The V6 save blob is what the browser stores, what the
   file export writes, what the file import reads and what the server
   persists. A campaign saved offline can be uploaded to a room later.
 * **The shell is cached, the artwork is fetched on demand.** The service

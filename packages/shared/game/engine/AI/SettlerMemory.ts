@@ -55,6 +55,18 @@ export interface SettlerMemoryOptions {
   threatRadius?: number;
 }
 
+/**
+ * Plain-JSON snapshot of the settler memory. Maps are stored as entry arrays
+ * because JSON turns a Map into `{}`; every field is a value the governor
+ * itself wrote, never a live engine reference.
+ */
+export interface SettlerMemoryState {
+  sites: SiteMemory[];
+  tileImprovements: Array<[string, TileImprovementMemory]>;
+  ledger: SettlerLedger;
+  currentTurn: number;
+}
+
 const DEFAULT_MAX_SITES = 200;
 const DEFAULT_SITE_TTL_TURNS = 25;
 const DEFAULT_THREAT_RADIUS = 3;
@@ -307,6 +319,63 @@ export class SettlerMemory {
   /** Threat radius used when scanning for hostiles near a site. */
   getThreatRadius(): number {
     return this.options.threatRadius;
+  }
+
+  // ── Save / load ─────────────────────────────────────────────────────────
+
+  /** Plain-JSON snapshot for the game save. */
+  exportState(): SettlerMemoryState {
+    return {
+      sites: this.getSites().map((site) => ({ ...site })),
+      tileImprovements: [...this.tileImprovements.entries()].map(
+        ([tileId, memory]) => [tileId, { ...memory }],
+      ),
+      ledger: { ...this.ledger },
+      currentTurn: this.currentTurn,
+    };
+  }
+
+  /**
+   * Restore a snapshot taken by {@link exportState}. Missing or malformed
+   * fields fall back to an empty memory rather than throwing: old saves have
+   * no settler memory at all, and a hand-edited one must not break the load.
+   */
+  restoreState(state: SettlerMemoryState | null | undefined): void {
+    this.sites.clear();
+    this.tileImprovements.clear();
+    this.ledger = {
+      settlersBuilt: 0,
+      settlersLost: 0,
+      sitesColonized: 0,
+      tilesImproved: 0,
+    };
+    this.currentTurn = 0;
+    if (!state || typeof state !== 'object') return;
+
+    if (Array.isArray(state.sites)) {
+      for (const site of state.sites) {
+        if (!site || typeof site.siteId !== 'string') continue;
+        if (typeof site.col !== 'number' || typeof site.row !== 'number') continue;
+        this.sites.set(site.siteId, { ...site });
+      }
+    }
+    if (Array.isArray(state.tileImprovements)) {
+      for (const entry of state.tileImprovements) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [tileId, memory] = entry;
+        if (typeof tileId !== 'string' || !memory || typeof memory !== 'object') continue;
+        this.tileImprovements.set(tileId, { ...memory });
+      }
+    }
+    if (state.ledger && typeof state.ledger === 'object') {
+      this.ledger = {
+        ...this.ledger,
+        ...state.ledger,
+      };
+    }
+    if (typeof state.currentTurn === 'number' && Number.isFinite(state.currentTurn)) {
+      this.currentTurn = state.currentTurn;
+    }
   }
 
   /** Drop entries not re-evaluated within TTL, then cap at maxSites. */

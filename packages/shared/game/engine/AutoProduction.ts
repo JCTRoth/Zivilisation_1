@@ -74,7 +74,7 @@ import {
 } from './AI/NavalDoctrine';
 import { AI_RESERVE_TURNS } from './AI/AIEconomicManager';
 import { ABSOLUTE_MIN_GOLD } from './EconomicManager';
-import { SettlerGovernor } from './AI/SettlerGovernor';
+import { SettlerGovernor, type SettlerGovernorState } from './AI/SettlerGovernor';
 
 /**
  * Hulls the AI will consider, cheapest first. The order only decides *which*
@@ -177,6 +177,14 @@ const EXPANSION_PARAMS: Record<StrategyProfile, { settlersPerCities: number; min
   defensive_turtle: { settlersPerCities: 4, minSettlers: 2, maxSettlers: 3, earlyBonus: true },
 };
 
+/** Plain-JSON snapshot of the production governor and its derived caches. */
+export interface AutoProductionState {
+  settlerGovernor: SettlerGovernorState;
+  navalDoctrineCache: Array<[number, { key: string; verdict: NavalDoctrineVerdict | null }]>;
+  airDoctrineCache: Array<[number, { key: string; verdict: AirDoctrineVerdict | null }]>;
+  airStageCache: Array<[string, boolean]>;
+}
+
 export class AutoProduction {
   private gameEngine: GameEngine;
   private settlerGovernor: SettlerGovernor;
@@ -251,10 +259,77 @@ export class AutoProduction {
 
   /** Reset any per-game state when starting a new game. */
   reset(): void {
-    // All production decisions are derived from the engine's current state.
+    // Production decisions are derived from the engine's current state, but
+    // the settler governor accumulates real history (sites, losses, improved
+    // tiles) that must not leak into the next game.
+    this.settlerGovernor.reset();
     this.navalDoctrineCache.clear();
     this.airDoctrineCache.clear();
     this.airStageCache.clear();
+    this.pendingWorksSettler = null;
+  }
+
+  // ── Save / load ─────────────────────────────────────────────────────────
+
+  /** Plain-JSON snapshot for the game save. */
+  exportState(): AutoProductionState {
+    return {
+      settlerGovernor: this.settlerGovernor.exportState(),
+      navalDoctrineCache: [...this.navalDoctrineCache.entries()].map(
+        ([civId, cached]) => [civId, { key: cached.key, verdict: cached.verdict }],
+      ),
+      airDoctrineCache: [...this.airDoctrineCache.entries()].map(
+        ([civId, cached]) => [civId, { key: cached.key, verdict: cached.verdict }],
+      ),
+      airStageCache: [...this.airStageCache.entries()],
+    };
+  }
+
+  /** Restore a snapshot taken by {@link exportState}. */
+  restoreState(state: AutoProductionState | null | undefined): void {
+    this.settlerGovernor.restoreState(state?.settlerGovernor);
+    this.navalDoctrineCache.clear();
+    this.airDoctrineCache.clear();
+    this.airStageCache.clear();
+    // One-call scratch: it never survives the call that created it, so a save
+    // cannot meaningfully carry it.
+    this.pendingWorksSettler = null;
+    if (!state || typeof state !== 'object') {
+      this.ensureWorksSource();
+      return;
+    }
+    if (Array.isArray(state.navalDoctrineCache)) {
+      for (const entry of state.navalDoctrineCache) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [civId, cached] = entry;
+        if (typeof civId !== 'number' || !cached || typeof cached !== 'object') continue;
+        this.navalDoctrineCache.set(civId, {
+          key: typeof cached.key === 'string' ? cached.key : '',
+          verdict: cached.verdict ?? null,
+        });
+      }
+    }
+    if (Array.isArray(state.airDoctrineCache)) {
+      for (const entry of state.airDoctrineCache) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [civId, cached] = entry;
+        if (typeof civId !== 'number' || !cached || typeof cached !== 'object') continue;
+        this.airDoctrineCache.set(civId, {
+          key: typeof cached.key === 'string' ? cached.key : '',
+          verdict: cached.verdict ?? null,
+        });
+      }
+    }
+    if (Array.isArray(state.airStageCache)) {
+      for (const entry of state.airStageCache) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [key, value] = entry;
+        if (typeof key === 'string' && typeof value === 'boolean') {
+          this.airStageCache.set(key, value);
+        }
+      }
+    }
+    this.ensureWorksSource();
   }
 
   /**

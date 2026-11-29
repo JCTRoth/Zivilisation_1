@@ -1,17 +1,17 @@
 /**
  * Save-file import/export.
  *
- * The exported file is the raw V5 save blob — byte-identical to what the
+ * The exported file is the raw V6 save blob — byte-identical to what the
  * server persists and to what the campaign library holds. One format, one
  * parser, one place that decides whether a file is acceptable.
  */
 
-import { isSupportedSaveVersion, describeSaveVersionSupport } from '@shared/types/saves';
+import { validateSaveData, describeSaveVersionSupport, type SaveValidationFailure } from '@shared/types/saves';
 
 /** The result of reading a save file from disk. */
 export type SaveFileReadResult =
   | { ok: true; json: string }
-  | { ok: false; reason: 'unreadable' | 'invalid-json' | 'unsupported-version' };
+  | { ok: false; reason: 'unreadable' | 'invalid-json' | 'unsupported-version' | 'invalid-save' };
 
 /** Read and validate a save file the player picked. */
 export async function readSaveFile(file: File): Promise<SaveFileReadResult> {
@@ -27,10 +27,13 @@ export async function readSaveFile(file: File): Promise<SaveFileReadResult> {
   } catch {
     return { ok: false, reason: 'invalid-json' };
   }
-  const version =
-    data && typeof data === 'object' ? (data as { version?: unknown }).version : undefined;
-  if (!isSupportedSaveVersion(version)) {
-    return { ok: false, reason: 'unsupported-version' };
+  const validation = validateSaveData(data);
+  if (!validation.ok) {
+    const failure = validation as { reason: SaveValidationFailure };
+    return {
+      ok: false,
+      reason: failure.reason === 'unsupported-version' ? 'unsupported-version' : 'invalid-save',
+    };
   }
   return { ok: true, json: text };
 }
@@ -38,12 +41,12 @@ export async function readSaveFile(file: File): Promise<SaveFileReadResult> {
 /** Type guard for the rejected variant (`ok` is not narrowed by the compiler here). */
 export function isSaveFileError(
   result: SaveFileReadResult,
-): result is { ok: false; reason: 'unreadable' | 'invalid-json' | 'unsupported-version' } {
+): result is { ok: false; reason: 'unreadable' | 'invalid-json' | 'unsupported-version' | 'invalid-save' } {
   return (result as { ok: boolean }).ok === false;
 }
 
 /** A message the player can act on. */
-export function describeSaveFileError(reason: 'unreadable' | 'invalid-json' | 'unsupported-version'): string {
+export function describeSaveFileError(reason: 'unreadable' | 'invalid-json' | 'unsupported-version' | 'invalid-save'): string {
   switch (reason) {
     case 'unreadable':
       return 'Could not read the selected file.';
@@ -51,6 +54,8 @@ export function describeSaveFileError(reason: 'unreadable' | 'invalid-json' | 'u
       return 'That file is not a valid save (bad JSON).';
     case 'unsupported-version':
       return `That save cannot be loaded (this build reads ${describeSaveVersionSupport()}).`;
+    case 'invalid-save':
+      return 'That file is not a complete save (missing or malformed game data).';
     default:
       return 'Invalid or incompatible save file.';
   }

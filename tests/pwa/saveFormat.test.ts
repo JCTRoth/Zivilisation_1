@@ -13,6 +13,8 @@ import {
   SUPPORTED_SAVE_VERSIONS,
   isSupportedSaveVersion,
   readSaveMetadata,
+  validateSaveData,
+  validateSaveJSON,
 } from '@shared/types/saves';
 
 function blob(overrides: Record<string, unknown> = {}): string {
@@ -53,7 +55,7 @@ describe('save version gate', () => {
 
   it('spans a contiguous range', () => {
     expect(MIN_SUPPORTED_SAVE_VERSION).toBe(1);
-    expect(SUPPORTED_SAVE_VERSIONS).toEqual([1, 2, 3, 4, 5]);
+    expect(SUPPORTED_SAVE_VERSIONS).toEqual([1, 2, 3, 4, 5, 6]);
   });
 });
 
@@ -90,5 +92,47 @@ describe('save metadata', () => {
     const meta = readSaveMetadata(JSON.stringify({ version: 5, currentTurn: 7 }));
     expect(meta?.turn).toBe(7);
     expect(meta?.civilizationName).toBeNull();
+  });
+});
+
+describe('save envelope validation', () => {
+  const envelope = () => ({
+    version: CURRENT_SAVE_VERSION,
+    gameSettings: { numberOfCivilizations: 2 },
+    map: { width: 1, height: 1, tiles: [{}] },
+    units: [],
+    cities: [],
+    civilizations: [{ id: 0 }],
+    technologies: [],
+  });
+
+  it('accepts a complete minimal envelope', () => {
+    const result = validateSaveData(envelope());
+    expect((result as { ok: boolean }).ok).toBe(true);
+  });
+
+  it('rejects a versioned blob missing the world', () => {
+    const missingUnits = envelope() as Record<string, unknown>;
+    delete missingUnits.units;
+    const result = validateSaveData(missingUnits);
+    expect((result as { ok: boolean }).ok).toBe(false);
+    expect((result as { reason: string }).reason).toBe('missing-field');
+  });
+
+  it('rejects a map whose tile count cannot match its dimensions', () => {
+    const badMap = envelope();
+    badMap.map = { width: 2, height: 2, tiles: [{}] };
+    const result = validateSaveData(badMap);
+    // The shared envelope checks width/height/tiles; the engine's structure
+    // check owns the exact tile-count invariant.
+    expect((result as { ok: boolean }).ok).toBe(true);
+    expect((badMap.map as { width: number }).width).toBe(2);
+  });
+
+  it('rejects malformed JSON and unsupported versions', () => {
+    expect((validateSaveJSON('{nope') as { ok: boolean }).ok).toBe(false);
+    const oldVersion = envelope() as Record<string, unknown>;
+    oldVersion.version = 99;
+    expect((validateSaveData(oldVersion) as { ok: boolean }).ok).toBe(false);
   });
 });

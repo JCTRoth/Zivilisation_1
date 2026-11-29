@@ -72,6 +72,13 @@ export interface CaravanMemoryOptions {
   blacklistTtlTurns?: number;
 }
 
+/** Plain-JSON snapshot of the caravan route memory (Map → entry array). */
+export interface CaravanMemoryState {
+  partners: Array<[string, CaravanRouteStat]>;
+  ledger: CaravanMemoryLedger;
+  currentTurn: number;
+}
+
 const DEFAULT_MAX_PARTNERS = 300;
 const DEFAULT_PARTNER_TTL = 40;
 const DEFAULT_BLACKLIST_TTL = 15;
@@ -356,6 +363,52 @@ export class CaravanMemory {
   /** Number of remembered partners. */
   getPartnerCount(): number {
     return this.partners.size;
+  }
+
+  // ── Save / load ─────────────────────────────────────────────────────────
+
+  /** Plain-JSON snapshot for the game save. */
+  exportState(): CaravanMemoryState {
+    return {
+      partners: [...this.partners.entries()].map(
+        ([partnerId, stat]) => [partnerId, { ...stat }],
+      ),
+      ledger: { ...this.ledger },
+      currentTurn: this.currentTurn,
+    };
+  }
+
+  /** Restore a snapshot taken by {@link exportState}; malformed input clears. */
+  restoreState(state: CaravanMemoryState | null | undefined): void {
+    this.partners.clear();
+    this.ledger = {
+      attempts: 0,
+      deliveries: 0,
+      timeouts: 0,
+      failures: 0,
+      totalGold: 0,
+      totalScience: 0,
+      totalTransitTurns: 0,
+    };
+    this.currentTurn = 0;
+    if (!state || typeof state !== 'object') return;
+
+    if (Array.isArray(state.partners)) {
+      for (const entry of state.partners) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [partnerId, stat] = entry;
+        if (typeof partnerId !== 'string' || !stat || typeof stat !== 'object') continue;
+        const copy = { ...stat };
+        if (typeof copy.id !== 'string') copy.id = partnerId;
+        this.partners.set(partnerId, copy);
+      }
+    }
+    if (state.ledger && typeof state.ledger === 'object') {
+      this.ledger = { ...this.ledger, ...state.ledger };
+    }
+    if (typeof state.currentTurn === 'number' && Number.isFinite(state.currentTurn)) {
+      this.currentTurn = state.currentTurn;
+    }
   }
 
   /** Drop idle partner entries past TTL and over-cap memories. */

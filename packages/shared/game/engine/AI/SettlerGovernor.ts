@@ -4,6 +4,7 @@
 import type { City, Unit } from '../../../types/game';
 import {
   SettlerMemory,
+  type SettlerMemoryState,
   type SiteMemory,
   type TileImprovementMemory,
 } from './SettlerMemory';
@@ -20,6 +21,13 @@ export interface ImprovementNeed {
   row: number;
   improvementType: string;
   priority: number;
+}
+
+/** Plain-JSON snapshot of the governor (assignments are live unit ids). */
+export interface SettlerGovernorState {
+  assignments: SettlerWorkAssignment[];
+  improvementQueue: ImprovementNeed[];
+  memory: SettlerMemoryState;
 }
 
 /** Tiles one works-settler is expected to cover before it needs replacing. */
@@ -389,5 +397,49 @@ export class SettlerGovernor {
   /** The underlying memory instance (for tests / advanced wiring). */
   getMemory(): SettlerMemory {
     return this.memory;
+  }
+
+  // ── Save / load ─────────────────────────────────────────────────────────
+
+  /** Plain-JSON snapshot for the game save. */
+  exportState(): SettlerGovernorState {
+    return {
+      assignments: [...this.assignments.values()].map((assignment) => ({ ...assignment })),
+      improvementQueue: this.improvementQueue.map((need) => ({ ...need })),
+      memory: this.memory.exportState(),
+    };
+  }
+
+  /**
+   * Restore a snapshot taken by {@link exportState}. The work-count callbacks
+   * are wiring, not state, and stay attached.
+   */
+  restoreState(state: SettlerGovernorState | null | undefined): void {
+    this.assignments.clear();
+    this.improvementQueue = [];
+    if (!state || typeof state !== 'object') {
+      this.memory.restoreState(undefined);
+      return;
+    }
+    if (Array.isArray(state.assignments)) {
+      for (const assignment of state.assignments) {
+        if (!assignment || typeof assignment.unitId !== 'string') continue;
+        this.assignments.set(assignment.unitId, { ...assignment });
+      }
+    }
+    if (Array.isArray(state.improvementQueue)) {
+      this.improvementQueue = state.improvementQueue
+        .filter((need) => !!need && typeof need === 'object')
+        .map((need) => ({ ...need }));
+      this.improvementQueue.sort((a, b) => b.priority - a.priority);
+    }
+    this.memory.restoreState(state.memory);
+  }
+
+  /** Drop all state (new game / failed load). */
+  reset(): void {
+    this.assignments.clear();
+    this.improvementQueue = [];
+    this.memory.restoreState(undefined);
   }
 }

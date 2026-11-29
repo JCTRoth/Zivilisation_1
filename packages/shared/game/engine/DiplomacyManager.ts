@@ -254,6 +254,7 @@ export class DiplomacyManager {
     this.contactedPairs.clear();
     this.embassyPairs.clear();
     this.warExhaustion.clear();
+    this.callToArmsAsked.clear();
     this.proposalSequence = 0;
   }
 
@@ -518,6 +519,39 @@ export class DiplomacyManager {
    */
   getWarExhaustion(civId: number): number {
     return this.warExhaustion.get(civId) ?? 0;
+  }
+
+  /** War wear per civ, for save/load (a Map would serialise as `{}`). */
+  exportWarExhaustion(): Array<[number, number]> {
+    return [...this.warExhaustion.entries()];
+  }
+
+  /**
+   * Restore war wear. Called after `restoreRelations()` (which clears the
+   * ledger); saves before v6 have no field, so they start at zero wear.
+   */
+  restoreWarExhaustion(entries: Array<[number, number]> | null | undefined): void {
+    this.warExhaustion.clear();
+    if (!Array.isArray(entries)) return;
+    for (const entry of entries) {
+      if (!Array.isArray(entry) || entry.length !== 2) continue;
+      const [civId, value] = entry;
+      if (typeof civId === 'number' && typeof value === 'number' && Number.isFinite(value)) {
+        this.warExhaustion.set(civId, Math.max(0, Math.min(EXHAUSTION_MAX, value)));
+      }
+    }
+  }
+
+  /** Proposal counter, for save/load (keeps proposal ids monotonic). */
+  getProposalSequence(): number {
+    return this.proposalSequence;
+  }
+
+  /** Restore the proposal counter; older saves start again at zero. */
+  restoreProposalSequence(sequence: unknown): void {
+    this.proposalSequence = typeof sequence === 'number' && Number.isFinite(sequence) && sequence >= 0
+      ? Math.floor(sequence)
+      : 0;
   }
 
   /** Restore event log from saved data (for load game) */

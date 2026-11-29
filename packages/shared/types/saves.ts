@@ -12,13 +12,13 @@
  */
 
 /** The version this build writes. */
-export const CURRENT_SAVE_VERSION = 5;
+export const CURRENT_SAVE_VERSION = 6;
 
 /** The oldest version this build can still migrate. */
 export const MIN_SUPPORTED_SAVE_VERSION = 1;
 
 /** The newest version this build can load. Bumped only with a migration. */
-export const MAX_SUPPORTED_SAVE_VERSION = 5;
+export const MAX_SUPPORTED_SAVE_VERSION = 6;
 
 /** Every version this build accepts, oldest first. */
 export const SUPPORTED_SAVE_VERSIONS: readonly number[] = Object.freeze(
@@ -106,4 +106,91 @@ export function readSaveMetadata(json: string): SaveMetadata | null {
     civilizationName: civ && typeof civ.name === 'string' ? civ.name : null,
     timestamp: typeof data.timestamp === 'number' && Number.isFinite(data.timestamp) ? data.timestamp : null,
   };
+}
+
+/** Why a save blob was rejected. Stable strings so the UI can localise them. */
+export type SaveValidationFailure =
+  | 'invalid-json'
+  | 'invalid-blob'
+  | 'unsupported-version'
+  | 'missing-field'
+  | 'invalid-field';
+
+export type SaveValidationResult =
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; reason: SaveValidationFailure; detail: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validate the parts of a save the engine dereferences unconditionally.
+ *
+ * This deliberately runs BEFORE the engine resets anything: a versioned but
+ * malformed blob (a hand-edited file, a truncated write) must be rejected
+ * without leaving the running game half-wiped. The deep per-entity checks
+ * (duplicate ids, dangling references) live in `GameEngine.loadGame`, which has
+ * the engine's own invariants to hand.
+ */
+export function validateSaveData(data: unknown): SaveValidationResult {
+  if (!isRecord(data)) {
+    return { ok: false, reason: 'invalid-blob', detail: 'save is not a JSON object' };
+  }
+  if (!isSupportedSaveVersion(data.version)) {
+    return {
+      ok: false,
+      reason: 'unsupported-version',
+      detail: `version ${String(data.version)} is not supported`,
+    };
+  }
+  if (!isRecord(data.gameSettings)) {
+    return { ok: false, reason: 'missing-field', detail: 'gameSettings' };
+  }
+  if (!isRecord(data.map)) {
+    return { ok: false, reason: 'missing-field', detail: 'map' };
+  }
+  const map = data.map;
+  if (
+    typeof map.width !== 'number' ||
+    !Number.isInteger(map.width) ||
+    map.width <= 0 ||
+    typeof map.height !== 'number' ||
+    !Number.isInteger(map.height) ||
+    map.height <= 0
+  ) {
+    return { ok: false, reason: 'invalid-field', detail: 'map.width/map.height' };
+  }
+  if (!Array.isArray(map.tiles)) {
+    return { ok: false, reason: 'invalid-field', detail: 'map.tiles' };
+  }
+
+  for (const key of ['units', 'cities', 'civilizations', 'technologies'] as const) {
+    if (!Array.isArray(data[key])) {
+      return { ok: false, reason: 'missing-field', detail: key };
+    }
+    if (!(data[key] as unknown[]).every(isRecord)) {
+      return { ok: false, reason: 'invalid-field', detail: key };
+    }
+  }
+
+  if (data.playerStorage !== undefined && !isRecord(data.playerStorage)) {
+    return { ok: false, reason: 'invalid-field', detail: 'playerStorage' };
+  }
+  if (data.unitPaths !== undefined && !isRecord(data.unitPaths)) {
+    return { ok: false, reason: 'invalid-field', detail: 'unitPaths' };
+  }
+
+  return { ok: true, data };
+}
+
+/** Parse + validate a save blob. Never throws on malformed input. */
+export function validateSaveJSON(json: string): SaveValidationResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    return { ok: false, reason: 'invalid-json', detail: 'not valid JSON' };
+  }
+  return validateSaveData(parsed);
 }

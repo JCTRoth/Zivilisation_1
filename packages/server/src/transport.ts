@@ -182,13 +182,21 @@ export class HttpTransport {
       if (action === 'save' && req.method === 'POST') {
         const room = await this.rooms.getOrLoad(roomId);
         if (!room) return this.missingRoom(res);
-        this.json(res, 200, { ok: room.flushSave() });
+        const ok = room.flushSave();
+        this.json(res, 200, {
+          ok,
+          ...(ok ? {} : { reason: room.engine.getLastSaveError() ?? 'SAVE_FAILED' }),
+        });
         return;
       }
       if (action === 'load' && req.method === 'POST') {
         const room = await this.rooms.getOrLoad(roomId);
         if (!room) return this.missingRoom(res);
-        this.json(res, 200, { ok: await room.engine.loadGame() });
+        const ok = await room.engine.loadGame();
+        this.json(res, 200, {
+          ok,
+          ...(ok ? {} : { reason: room.engine.getLastLoadError() ?? 'LOAD_FAILED' }),
+        });
         return;
       }
       if (action === 'events' && req.method === 'GET') {

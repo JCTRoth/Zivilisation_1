@@ -59,6 +59,11 @@ export const AI_RESERVE_TURNS: Record<StrategyProfile, number> = {
 const AI_RESERVE_REBUILD = 0.1;
 const AI_MIN_GOLD_RESERVE = ABSOLUTE_MIN_GOLD;
 
+/** Plain-JSON snapshot of the reconciliation ledger. */
+export interface AIEconomicManagerState {
+  reconcileStreaks: Array<[number, number]>;
+}
+
 export class AIEconomicManager {
   private gameEngine: GameEngine;
   private econ: EconomicManager;
@@ -143,6 +148,31 @@ export class AIEconomicManager {
    * the freeze after a turn boundary rebuilds nothing.
    */
   private reconcileStreaks = new Map<number, number>();
+
+  // ── Save / load ─────────────────────────────────────────────────────────
+
+  /** Plain-JSON snapshot for the game save. */
+  exportState(): AIEconomicManagerState {
+    return { reconcileStreaks: [...this.reconcileStreaks.entries()] };
+  }
+
+  /** Restore a snapshot taken by {@link exportState}. */
+  restoreState(state: AIEconomicManagerState | null | undefined): void {
+    this.reconcileStreaks.clear();
+    if (!state || typeof state !== 'object' || !Array.isArray(state.reconcileStreaks)) return;
+    for (const entry of state.reconcileStreaks) {
+      if (!Array.isArray(entry) || entry.length !== 2) continue;
+      const [civId, streak] = entry;
+      if (typeof civId === 'number' && typeof streak === 'number') {
+        this.reconcileStreaks.set(civId, streak);
+      }
+    }
+  }
+
+  /** Drop per-game state (new game / failed load). */
+  reset(): void {
+    this.reconcileStreaks.clear();
+  }
 
   /**
    * Public helper for AutoProduction / AI unit-queue logic.

@@ -25,9 +25,11 @@
  *     the coordinator is skipped, has no state, or disagrees with an AI, the
  *     member AI still works — it just loses the coordination bonus. Nothing
  *     here can hard-lock a unit or block a turn.
- *   * **Stateless across rounds.** Claims are recomputed each round from live
- *     engine state; POIs expire by age. Nothing here is persisted, so the save
- *     format stays at v5 and loading a save cannot produce stale directives.
+ *   * **Recomputed each round, persisted within one.** Claims and defense
+ *     assignments are recomputed from live engine state every round; POIs
+ *     expire by age. The current round's directives round-trip through a save
+ *     (v6) so loading mid-round does not lose a war plan or a player pin.
+ *     Dangling unit/city references are pruned after restore.
  *   * **FFA-inert.** With `!teamManager.enabled` every query returns
  *     "no directive" and `processRound` clears state, so free-for-all games
  *     behave exactly as before.
@@ -104,6 +106,19 @@ function cellKey(col: number, row: number): string {
   return `${col},${row}`;
 }
 
+/** Plain-JSON snapshot of the coordinator's directives (every Map → entries). */
+export interface TeamCoordinatorState {
+  claimsByTeam: Array<[number, Array<[string, string]>]>;
+  poiByTeam: Array<[number, TeamPoi[]]>;
+  warPlanByTeam: Array<[number, TeamWarPlan]>;
+  defenseByTeam: Array<[number, TeamDefenseDirective[]]>;
+  pinnedPrimaryByTeam: Array<[number, { col: number; row: number; civId: number }]>;
+  defenseRequests: Array<[string, { ownerCivId: number; col: number; row: number; round: number }]>;
+  claimYields: number;
+  fallbackPicks: number;
+  currentRound: number;
+}
+
 export class TeamCoordinator {
   private readonly gameEngine: GameEngine;
   /** teamId -> ("col,row" -> owning unit id). Recomputed every round. */
@@ -146,7 +161,159 @@ export class TeamCoordinator {
     this.defenseByTeam.clear();
     this.pinnedPrimaryByTeam.clear();
     this.defenseRequests.clear();
+    this.claimYields = 0;
+    this.fallbackPicks = 0;
     this.currentRound = 0;
+  }
+
+  // ── Save / load ─────────────────────────────────────────────────────────
+
+  /** Plain-JSON snapshot for the game save. */
+  exportState(): TeamCoordinatorState {
+    return {
+      claimsByTeam: [...this.claimsByTeam.entries()].map(([teamId, claims]) => [
+        teamId,
+        [...claims.entries()],
+      ]),
+      poiByTeam: [...this.poiByTeam.entries()].map(([teamId, pois]) => [
+        teamId,
+        pois.map((poi) => ({ ...poi })),
+      ]),
+      warPlanByTeam: [...this.warPlanByTeam.entries()].map(([teamId, plan]) => [
+        teamId,
+        { ...plan, primary: { ...plan.primary } },
+      ]),
+      defenseByTeam: [...this.defenseByTeam.entries()].map(([teamId, directives]) => [
+        teamId,
+        directives.map((directive) => ({ ...directive })),
+      ]),
+      pinnedPrimaryByTeam: [...this.pinnedPrimaryByTeam.entries()].map(([teamId, target]) => [
+        teamId,
+        { ...target },
+      ]),
+      defenseRequests: [...this.defenseRequests.entries()].map(([cityId, request]) => [
+        cityId,
+        { ...request },
+      ]),
+      claimYields: this.claimYields,
+      fallbackPicks: this.fallbackPicks,
+      currentRound: this.currentRound,
+    };
+  }
+
+  /** Restore a snapshot taken by {@link exportState}. */
+  restoreState(state: TeamCoordinatorState | null | undefined): void {
+    this.reset();
+    if (!state || typeof state !== 'object') return;
+
+    if (Array.isArray(state.claimsByTeam)) {
+      for (const entry of state.claimsByTeam) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [teamId, claims] = entry;
+        if (typeof teamId !== 'number' || !Array.isArray(claims)) continue;
+        const map = new Map<string, string>();
+        for (const claim of claims) {
+          if (!Array.isArray(claim) || claim.length !== 2) continue;
+          const [cell, unitId] = claim;
+          if (typeof cell === 'string' && typeof unitId === 'string') map.set(cell, unitId);
+        }
+        this.claimsByTeam.set(teamId, map);
+      }
+    }
+    if (Array.isArray(state.poiByTeam)) {
+      for (const entry of state.poiByTeam) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [teamId, pois] = entry;
+        if (typeof teamId !== 'number' || !Array.isArray(pois)) continue;
+        this.poiByTeam.set(
+          teamId,
+          pois.filter((poi): poi is TeamPoi => !!poi && typeof poi === 'object').map((poi) => ({ ...poi })),
+        );
+      }
+    }
+    if (Array.isArray(state.warPlanByTeam)) {
+      for (const entry of state.warPlanByTeam) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [teamId, plan] = entry;
+        if (typeof teamId !== 'number' || !plan || typeof plan !== 'object' || !plan.primary) continue;
+        this.warPlanByTeam.set(teamId, {
+          assignedRound: plan.assignedRound,
+          primary: { ...plan.primary },
+        });
+      }
+    }
+    if (Array.isArray(state.defenseByTeam)) {
+      for (const entry of state.defenseByTeam) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [teamId, directives] = entry;
+        if (typeof teamId !== 'number' || !Array.isArray(directives)) continue;
+        this.defenseByTeam.set(
+          teamId,
+          directives
+            .filter((directive): directive is TeamDefenseDirective => !!directive && typeof directive === 'object')
+            .map((directive) => ({ ...directive })),
+        );
+      }
+    }
+    if (Array.isArray(state.pinnedPrimaryByTeam)) {
+      for (const entry of state.pinnedPrimaryByTeam) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [teamId, target] = entry;
+        if (typeof teamId !== 'number' || !target || typeof target !== 'object') continue;
+        this.pinnedPrimaryByTeam.set(teamId, { ...target });
+      }
+    }
+    if (Array.isArray(state.defenseRequests)) {
+      for (const entry of state.defenseRequests) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [cityId, request] = entry;
+        if (typeof cityId !== 'string' || !request || typeof request !== 'object') continue;
+        this.defenseRequests.set(cityId, { ...request });
+      }
+    }
+    if (typeof state.claimYields === 'number') this.claimYields = state.claimYields;
+    if (typeof state.fallbackPicks === 'number') this.fallbackPicks = state.fallbackPicks;
+    if (typeof state.currentRound === 'number') this.currentRound = state.currentRound;
+  }
+
+  /**
+   * Drop directives that name units or cities no longer on the loaded board.
+   * Called by the engine after the world is restored; a stale claim would make
+   * a scout yield a region to a unit that no longer exists, and a stale defense
+   * directive would ask a dead city to be defended.
+   */
+  pruneRestoredReferences(
+    unitIds: ReadonlySet<string>,
+    cityIds: ReadonlySet<string>,
+  ): void {
+    for (const [teamId, claims] of this.claimsByTeam) {
+      const next = new Map<string, string>();
+      for (const [cell, unitId] of claims) {
+        if (unitIds.has(unitId)) next.set(cell, unitId);
+      }
+      this.claimsByTeam.set(teamId, next);
+    }
+    for (const [teamId, directives] of this.defenseByTeam) {
+      this.defenseByTeam.set(
+        teamId,
+        directives.filter((directive) => cityIds.has(directive.cityId)),
+      );
+    }
+    for (const cityId of [...this.defenseRequests.keys()]) {
+      if (!cityIds.has(cityId)) this.defenseRequests.delete(cityId);
+    }
+    // War plans and player pins name a city by coordinate. If that city is
+    // gone, the directive is stale; keeping it would send the team to an
+    // empty tile for the rest of the game.
+    const cityAt = (col: number, row: number) => this.gameEngine.getCityAt?.(col, row) ?? null;
+    for (const [teamId, plan] of this.warPlanByTeam) {
+      const city = cityAt(plan.primary.col, plan.primary.row);
+      if (!city || city.civilizationId !== plan.primary.civId) this.warPlanByTeam.delete(teamId);
+    }
+    for (const [teamId, target] of this.pinnedPrimaryByTeam) {
+      const city = cityAt(target.col, target.row);
+      if (!city || city.civilizationId !== target.civId) this.pinnedPrimaryByTeam.delete(teamId);
+    }
   }
 
   /**

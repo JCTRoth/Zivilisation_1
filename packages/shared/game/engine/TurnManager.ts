@@ -91,6 +91,23 @@ export class TurnManager {
   isAITurnInProgress(): boolean { return this.aiTurnInProgress; }
 
   /**
+   * Wait until no AI turn or GoTo execution is mutating the engine.
+   *
+   * `loadGame` pauses the engine and then needs the in-flight work to unwind
+   * before it replaces the world. The wait is bounded: a wedged AI turn must
+   * not make loading impossible, and the load-epoch guard in `AIManager`
+   * stops any straggler from mutating the new state afterwards.
+   */
+  async waitForIdle(timeoutMs = 2500): Promise<boolean> {
+    const started = Date.now();
+    while (this.aiTurnInProgress || this.isProcessingGoToPaths) {
+      if (Date.now() - started >= timeoutMs) return false;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return true;
+  }
+
+  /**
    * Restore turn state after loading a save: the round counter, whose turn it
    * is and which phase they are in. Without this the manager stayed at
    * round 0 / no player after a load and turn processing misbehaved.
@@ -103,6 +120,15 @@ export class TurnManager {
     if (typeof state.roundNumber === 'number') this.roundNumber = state.roundNumber;
     if (state.currentPlayer !== undefined) this.currentPlayer = state.currentPlayer;
     if (state.currentPhase !== undefined) this.currentPhase = state.currentPhase;
+    // The deferred flags and the in-flight guards describe the PREVIOUS
+    // session's call stack. They must not be replayed against the loaded world:
+    // `onGameResumed` would otherwise start a turn or advance a turn that the
+    // old game had queued. Paths are restored separately after this call.
+    this.playerRegistered = false;
+    this.deferredStartCivId = null;
+    this.deferredAdvance = false;
+    this.aiTurnInProgress = false;
+    this.isProcessingGoToPaths = false;
     debugLog(`[TurnManager] Restored state — round ${this.roundNumber}, player ${this.currentPlayer}, phase ${this.currentPhase}`);
   }
 
@@ -115,6 +141,8 @@ export class TurnManager {
     this.roundNumber = 0;
     this.aiTurnInProgress = false;
     this.isProcessingGoToPaths = false;
+    this.deferredStartCivId = null;
+    this.deferredAdvance = false;
   }
 
   // --- Event helper ---
@@ -1645,6 +1673,8 @@ export class TurnManager {
   }
 
   private async processAutomatedMovements(civilizationId: number): Promise<void> {
+    const loadEpoch = this.gameEngine.getLoadEpoch?.() ?? 0;
+    const loadChanged = () => (this.gameEngine.getLoadEpoch?.() ?? 0) !== loadEpoch;
     const unitsWithPaths = Array.from(this.unitPaths.entries())
       .filter(([unitId]) => {
         const unit = this.gameEngine.units.find((u) => u.id === unitId);
@@ -1665,6 +1695,10 @@ export class TurnManager {
     const units = this.gameEngine.units.filter((u) => u.civilizationId === civilizationId && (u.movesRemaining || 0) > 0);
     
     for (const unit of units) {
+      if (loadChanged()) {
+        debugLog('[TurnManager] A save was loaded — stopping stale GoTo execution');
+        return;
+      }
       const path = this.unitPaths.get(unit.id);
       if (!path || path.length === 0) continue;
       
@@ -1699,6 +1733,10 @@ export class TurnManager {
         debugLog(`[TurnManager] 🎬 Using animated GoTo movement for human player unit ${unit.id}`);
         try {
           const result = await this.gameEngine.goToManager.executePathWithAnimation(unit.id, 200); // 200ms delay between moves
+          if (loadChanged()) {
+            debugLog('[TurnManager] A save was loaded during an animated GoTo — stopping stale execution');
+            return;
+          }
           if (result.success) {
             debugLog(`[TurnManager] ✅ Animated path completed for unit ${unit.id}, ${result.stepsCompleted} steps taken`);
             if (this.unitPaths.get(unit.id)?.length === 0) {
@@ -1738,6 +1776,10 @@ export class TurnManager {
             // Pace automated AI movement so visible enemy moves animate instead
             // of teleporting. No-op (and instant) when animations are disabled.
             await this.gameEngine.runtime.awaitPendingAnimations();
+            if (loadChanged()) {
+              debugLog('[TurnManager] A save was loaded during GoTo movement — stopping stale execution');
+              return;
+            }
           } else {
             debugLog(`[TurnManager] ❌ Path step failed for unit ${unit.id}, reason=${result?.reason}`);
             // Only clear path if blocked, not if just out of moves

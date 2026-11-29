@@ -496,7 +496,7 @@ on demand.
 
 By design: campaigns are on the device. Use `GAME ▸ Campaigns ▸ Export` to
 download a `.json` file and `Import from file` on the other device. The format
-is the same V5 blob the server persists.
+is the same V6 blob the server persists.
 
 === `QuotaExceededError` or "Device storage is full"
 

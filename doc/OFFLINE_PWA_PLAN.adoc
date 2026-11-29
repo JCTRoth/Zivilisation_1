@@ -68,7 +68,7 @@ sections that follow describe the design.
   with the network off.
 * `GAME ▸ Save Game` now also keeps the campaign on the device, so
   `GAME ▸ Campaigns` can list, continue, export, import and delete it.
-* The file picker accepts the app's own V5 saves — a long-standing bug that
+* The file picker accepts the app's own V6 saves — a long-standing bug that
   made "Load Game" reject the game's own files.
 * `Ctrl+S` / `Ctrl+L` now report what they did.
 * A dropped connection shows a banner instead of failing silently; a
@@ -142,7 +142,7 @@ Consequences that shape every decision below:
 * **No engine changes.** The engine keeps talking to the synchronous
   `SaveStore` port it already has. The browser-side implementation of that port
   becomes memory-backed + write-through, which is invisible to the engine.
-* **One save format.** The V5 blob is what the browser stores, what the file
+* **One save format.** The V6 blob is what the browser stores, what the file
   export writes, what the file import reads, and what the server persists. A
   campaign saved offline can be uploaded to a server room and vice versa.
 * **One codebase.** Everything offline-specific lives in
@@ -198,7 +198,7 @@ Consequences that shape every decision below:
 * The `SaveStore` port (`packages/shared/ports/saveStore.ts`) already exists
   precisely so the engine never touches `localStorage` directly. The offline
   work extends that seam instead of hacking around it.
-* The server already persists the identical V5 blob, so cross-device and
+* The server already persists the identical V6 blob, so cross-device and
   cross-mode compatibility comes for free.
 
 == Decisions taken
@@ -226,7 +226,7 @@ The following decisions were confirmed with the user before implementation.
 |Remote sessions already reconnect with exponential backoff (`packages/web/src/remoteEvents.ts`). Forking a remote game into a local engine would create a divergence problem that needs a merge story; that is out of scope.
 
 |Export file format
-|*The raw V5 JSON blob, unchanged.*
+|*The raw V6 JSON blob, unchanged.*
 |Byte-compatible with the server's persisted blob and with the engine's loader. A file saved offline can be uploaded to a room later and vice versa.
 |===
 
@@ -253,7 +253,7 @@ The following decisions were confirmed with the user before implementation.
 │    └── mirror ───────▶ localStorage (fallback + legacy)      │
 └──────────────────────────────────────────────────────────────┘
              ▲                            ▲
-             │ same V5 blob              │ same V5 blob
+             │ same V6 blob              │ same V6 blob
 ┌────────────┴───────────┐   ┌────────────┴─────────────┐
 │ Service worker         │   │ packages/server          │
 │  ├── precache: shell   │   │  GameRoom → GameEngine   │
@@ -353,7 +353,7 @@ change.
 |None. `npm run build` produces one artifact. The service worker is generated *into* that artifact by a Vite plugin.
 
 |A second save format for offline vs online
-|None. One V5 blob, written and read by the same engine code in both worlds.
+|None. One V6 blob, written and read by the same engine code in both worlds.
 
 |A second copy of the save/load UI logic
 |None. The campaign manager is a view over the same `CampaignStore` the engine's store facade writes to.
@@ -382,9 +382,9 @@ Deliverable: `doc/OFFLINE_PWA_PLAN.adoc`.
 
 [source,typescript]
 ----
-export const CURRENT_SAVE_VERSION = 5;
+export const CURRENT_SAVE_VERSION = 6;
 export const MIN_SUPPORTED_SAVE_VERSION = 1;
-export const MAX_SUPPORTED_SAVE_VERSION = 5;
+export const MAX_SUPPORTED_SAVE_VERSION = 6;
 export function isSupportedSaveVersion(version: unknown): boolean;
 export interface SaveBlobHeader { version: number; currentTurn?: number; ... }
 export function readSaveMetadata(json: string): SaveMeta | null;
@@ -394,9 +394,10 @@ export function readSaveMetadata(json: string): SaveMeta | null;
 `isSupportedSaveVersion()`. One source of truth, so the gate can never drift
 again — this is the "no duplication" rule applied to the version check.
 
-*Acceptance:* a V5 file written by the app loads back through GAME ▸ Load
-Game; a V6 file is rejected with a clear message; `tests/pwa/saveFormat.test.ts`
-covers 1..5 accepted, 0/6/NaN/`"5"` rejected.
+*Acceptance:* a V6 file written by the app loads back through GAME ▸ Load
+Game; a file from a newer version is rejected with a clear message;
+`tests/pwa/saveFormat.test.ts` covers 1..6 accepted, and 0/7/NaN/`"6"`
+rejected.
 
 === Phase 2 — The campaign store port
 
@@ -615,7 +616,7 @@ location = /index.html { add_header Cache-Control "no-cache" always; }
 |Suite |Coverage
 
 |`tests/pwa/saveFormat.test.ts`
-|Version gate 1..5, metadata parsing, malformed JSON.
+|Version gate 1..6, metadata parsing, malformed JSON.
 
 |`tests/pwa/campaignStore.test.ts`
 |Memory store + IndexedDB store (via `fake-indexeddb`): write/read/list/remove, ordering, quota error.
@@ -688,7 +689,7 @@ The static server for the e2e spec is a tiny committed script
 |IndexedDB campaign library + autosave slot. Resume with `GAME ▸ Load Game`, `GAME ▸ Campaigns` or `Ctrl+L` from a running game; the pre-game wizard has no library or Continue card. The restored state includes the RNG stream.
 
 |"The game can load its state from a local file."
-|The file import path now accepts the app's own V5 saves (the version gate is fixed) and writes them into the campaign library, so an imported file is also resumable.
+|The file import path now accepts the app's own V6 saves (the version gate is fixed) and writes them into the campaign library, so an imported file is also resumable.
 
 |"Without source code duplication."
 |One engine in `packages/shared`, one build artifact, one save format, one version gate, one set of UI paths. The new code is limited to `packages/web/src/pwa/**`, `packages/shared/ports/**` and the Vite plugin — none of which duplicates the game.

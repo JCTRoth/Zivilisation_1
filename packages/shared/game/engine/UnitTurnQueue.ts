@@ -38,6 +38,19 @@ export class UnitTurnQueue {
   }
 
   /**
+   * Drop every per-player queue and current-unit marker.
+   *
+   * The queue is transient (rebuilt from live units at the start of a turn),
+   * but a load replaces those units: keeping the old ids would let a stale
+   * queue hand the new game a unit id that no longer exists (or, before v6 id
+   * counters, one that was reused by a different unit).
+   */
+  reset(): void {
+    this.playerQueues.clear();
+    this.currentUnitId.clear();
+  }
+
+  /**
    * Set callback for queue state changes
    */
   setOnQueueChange(callback: ((civilizationId: number, currentUnitId: string | null, queueLength: number) => void) | null): void {

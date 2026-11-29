@@ -303,20 +303,20 @@ disagree about a team's colour or label.
 
 == 8. Save and load
 
-The save format is *version 5*. The team state rides in two places:
+The save format is *version 6*. The team state rides in two places:
 
 * `gameSettings.fixedAlliances` — whether the mode is on,
 * `gameSettings.teamAssignments` — slot-indexed team indices,
 * `civilizations[].teamId` — the denormalised copy used by the UI.
 
-On load the engine validates the version (`1..5`), restores the settings and
+On load the engine validates the version (`1..6`), restores the settings and
 civilizations, rebuilds `TeamManager` from `teamAssignments`, then reapplies the
 team invariants *after* the diplomacy relations are restored. A stale teammate
 war in the save is therefore repaired to an alliance.
 
-Versions 1–4 have no team fields and load as free-for-all. A version-5 save
-with `fixedAlliances: false` (or an invalid assignment) also loads as
-free-for-all.
+Versions 1–4 have no team fields and load as free-for-all. A version-5 or
+version-6 save with `fixedAlliances: false` (or an invalid assignment) also
+loads as free-for-all.
 
 See link:save-load-system.adoc[Save & Load System] for the full format.
 

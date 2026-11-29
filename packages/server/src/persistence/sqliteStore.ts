@@ -8,7 +8,7 @@ import { RoomRepository } from './roomRepository';
 /**
  * SQLite persistence backend (report step 6).
  *
- * The game state itself stays an opaque V5 save blob — the engine's own
+ * The game state itself stays an opaque V6 save blob — the engine's own
  * migration code owns its evolution. Only the envelope columns (version,
  * RNG state, timestamps) live in the database, so schema changes here do not
  * touch the simulation.

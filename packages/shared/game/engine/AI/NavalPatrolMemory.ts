@@ -122,6 +122,17 @@ export interface NavalMemoryLedger {
   pruned: number;
 }
 
+/** Plain-JSON snapshot of the fleet's memory (every Map → entry array). */
+export interface NavalPatrolMemoryState {
+  sweeps: Array<[number, number]>;
+  contacts: Array<[number, NavalContact[]]>;
+  danger: Array<[number, NavalDangerZone]>;
+  sealifts: Array<[string, SealiftRun]>;
+  intents: Array<[string, HullIntent]>;
+  currentTurn: number;
+  pruned: number;
+}
+
 export interface NavalPatrolMemoryOptions {
   /** Cap on remembered patrol tiles. */
   maxSweeps?: number;
@@ -511,8 +522,9 @@ export class NavalPatrolMemory {
    *
    * This used to hang off the `Unit` object as `_navalIntent`, which meant AI
    * bookkeeping was being written into a unit that the save serialiser copies.
-   * Keeping it here makes it (a) prunable, (b) absent from save games, and
-   * (c) testable without an engine.
+   * Keeping it here makes it (a) prunable, (b) part of the manager's explicit
+   * v6 snapshot rather than a stray unit field, and (c) testable without an
+   * engine.
    */
   intentFor(unitId: string): HullIntent | undefined {
     return this.intents.get(unitId);
@@ -572,6 +584,91 @@ export class NavalPatrolMemory {
       this.pruned += 1;
     }
     return lost;
+  }
+
+  // ── save / load ─────────────────────────────────────────────────────────
+
+  /** Plain-JSON snapshot for the game save. */
+  exportState(): NavalPatrolMemoryState {
+    return {
+      sweeps: [...this.sweeps.entries()],
+      contacts: [...this.contacts.entries()].map(
+        ([civId, list]) => [civId, list.map((contact) => ({ ...contact }))],
+      ),
+      danger: [...this.danger.entries()].map(
+        ([key, zone]) => [key, { ...zone }],
+      ),
+      sealifts: [...this.sealifts.entries()].map(
+        ([transportId, run]) => [transportId, { ...run }],
+      ),
+      intents: [...this.intents.entries()].map(
+        ([unitId, intent]) => [unitId, { ...intent }],
+      ),
+      currentTurn: this.currentTurn,
+      pruned: this.pruned,
+    };
+  }
+
+  /** Restore a snapshot taken by {@link exportState}; malformed input clears. */
+  restoreState(state: NavalPatrolMemoryState | null | undefined): void {
+    this.sweeps.clear();
+    this.contacts.clear();
+    this.danger.clear();
+    this.sealifts.clear();
+    this.intents.clear();
+    this.currentTurn = 0;
+    this.pruned = 0;
+    if (!state || typeof state !== 'object') return;
+
+    if (Array.isArray(state.sweeps)) {
+      for (const entry of state.sweeps) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [key, turn] = entry;
+        if (typeof key !== 'number' || typeof turn !== 'number') continue;
+        this.sweeps.set(key, turn);
+      }
+    }
+    if (Array.isArray(state.contacts)) {
+      for (const entry of state.contacts) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [civId, list] = entry;
+        if (typeof civId !== 'number' || !Array.isArray(list)) continue;
+        const contacts = list
+          .filter((contact): contact is NavalContact => !!contact && typeof contact === 'object')
+          .map((contact) => ({ ...contact }));
+        if (contacts.length > 0) this.contacts.set(civId, contacts);
+      }
+    }
+    if (Array.isArray(state.danger)) {
+      for (const entry of state.danger) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [key, zone] = entry;
+        if (typeof key !== 'number' || !zone || typeof zone !== 'object') continue;
+        this.danger.set(key, { ...zone });
+      }
+    }
+    if (Array.isArray(state.sealifts)) {
+      for (const entry of state.sealifts) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [transportId, run] = entry;
+        if (typeof transportId !== 'string' || !run || typeof run !== 'object') continue;
+        this.sealifts.set(transportId, { ...run, transportId });
+      }
+    }
+    if (Array.isArray(state.intents)) {
+      for (const entry of state.intents) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [unitId, intent] = entry;
+        if (typeof unitId !== 'string' || !intent || typeof intent !== 'object') continue;
+        this.intents.set(unitId, { ...intent });
+      }
+    }
+    if (typeof state.currentTurn === 'number' && Number.isFinite(state.currentTurn)) {
+      this.currentTurn = state.currentTurn;
+    }
+    if (typeof state.pruned === 'number' && Number.isFinite(state.pruned)) {
+      this.pruned = state.pruned;
+    }
   }
 
   // ── diagnostics ─────────────────────────────────────────────────────────

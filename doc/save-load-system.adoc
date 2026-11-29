@@ -20,6 +20,68 @@ connection.
 The full design — and the reasons behind it — are in
 link:OFFLINE_PWA_PLAN.adoc[Offline Play & PWA — Implementation Plan].
 
+=== Implementation status
+
+[cols="1,4", options="header"]
+|===
+|Block |Status
+
+|Save contract v6 + envelope validation
+|*Done.* `CURRENT_SAVE_VERSION` and `MAX_SUPPORTED_SAVE_VERSION` are 6.
+`validateSaveData()` / `validateSaveJSON()` reject malformed blobs before
+the engine mutates anything.
+
+|Leaf AI memory snapshots
+|*Done.* `SettlerMemory`, `CaravanMemory` and `NavalPatrolMemory` export and
+restore plain-JSON snapshots (Maps as entry arrays).
+
+|AI owners (`AIManager`, `AutoProduction`, `AIEconomicManager`)
+|*Done.* Caravan missions, naval memories, reach caches, settler memory,
+doctrine caches and reconcile streaks all round-trip. Restoring prunes
+missions for units that are not on the loaded board.
+
+|Team coordinator
+|*Done.* War plans, player pins, defense directives, claims and POIs are
+persisted; claims/defense are recomputed on the next round, and dangling
+unit/city references are pruned after restore.
+
+|Nomads
+|*Done.* The whole tribe round-trips: clan, standing/stance, treasury,
+routes, camps, road legs, caravans, settlement spots, offers and the open
+audience. References to dead riders/razed cities are pruned on restore.
+Saves before v6 keep the documented wipe.
+
+|Diplomacy, victory, turn state
+|*Done.* War exhaustion and the proposal counter are persisted. The final
+`GameResult` is kept on `VictoryManager` and restored with the game. The turn
+manager drops deferred start/advance flags, in-flight AI/GoTo guards and old
+paths on load; `UnitTurnQueue.reset()` clears every per-player queue.
+
+|Async quiesce
+|*Done.* `loadGame` bumps a monotonic load epoch; a stale AI turn or GoTo run
+checks it after every await and stops. `TurnManager.waitForIdle()` gives the
+old work a bounded window to unwind before the world is replaced.
+
+|Engine save/load rewrite
+|*Done.* v6 writes `devMode`, id counters, victory/result, war exhaustion,
+proposal sequence, team directives, AI memories, production caches and the
+nomad tribe. Load validates before resetting, quiesces async work, drops
+defeated corpses, relinks capitals, rehydrates every Set, rebuilds `warWith`
+from diplomacy, sizes fog arrays to the real map, restores the turn queue and
+syncs human seats/pause/result to the store.
+
+|Browser persistence + server load handling
+|*Done.* Ctrl+L hydrates IndexedDB first. Manual save/import await the real
+write and surface a failure instead of toasting success. Imported files are
+loaded from their blob before being added to the library, so a rejected file
+is never stored. The server logs the engine's load/save reason and reports it
+on `/load` and `/save`.
+
+|Tests + final format documentation
+|*Done.* `tests/saveLoadV6.test.ts` covers the audited gaps; the full suite
+(3,089 tests) passes.
+|===
+
 === Architecture
 
 Three layers, each with one owner:
@@ -40,8 +102,9 @@ Three layers, each with one owner:
 |===
 
 Because the facade keeps a synchronous in-memory map, `GameEngine.saveGame()`
-and `GameEngine.loadGame()` work unchanged — and the server, which writes to
-SQLite through the same port, is unaffected.
+and `GameEngine.loadGame()` work unchanged. The server uses the same port with
+Postgres or SQLite (the in-memory store is only the `GameRoom` fallback). See
+<<server-persistence>>.
 
 === The campaign library
 
@@ -57,7 +120,7 @@ A *campaign* is one named entry in the library:
   "civilizationName": "Rome",
   "updatedAt": 1763654321000,
   "sizeBytes": 2718344,
-  "version": 5,
+  "version": 6,
   "kind": "manual"
 }
 ----
@@ -83,13 +146,15 @@ A *campaign* is one named entry in the library:
 When the player clicks **Save Game** in the GAME menu:
 
 . `gameEngine.getSaveJSON()` serializes the complete game state to JSON.
-. The blob is written into the campaign library under the manual slot
-  `civ1_savegame` — so the game can be continued later, offline.
-. The same JSON is handed to the browser as a download through a temporary
+. The JSON is handed to the browser as a download through a temporary
   `<a download>` element; the file name follows the pattern
   `civ1-save-turn-{turn}.json`.
+. The same blob is written into the campaign library under the manual slot
+  `civ1_savegame` and the write is *awaited*.
 
 On success a notification *"Game saved to civ1-save-turn-{n}.json"* is shown.
+If the file downloaded but the local library write failed, the player gets an
+error toast naming the failed local copy instead of a false success.
 
 === Load Game (File Picker)
 
@@ -97,10 +162,14 @@ When the player clicks **Load Game**:
 
 . The native file picker opens, filtered to `.json`.
 . The file is read with `file.text()` and validated against the shared
-  version contract (`packages/shared/types/saves.ts`).
-. The blob is added to the campaign library under the manual slot.
-. `gameEngine.loadGame()` restores the state; the UI then forces a full
-  store sync (map, units, cities, civilizations, technologies, visibility).
+  envelope (`validateSaveData()` in `packages/shared/types/saves.ts`).
+. `gameEngine.loadGameJSON()` validates the engine invariants and restores the
+  game *from the blob*, before anything is stored.
+. Only after a successful load is the blob added to the campaign library
+  under the manual slot. A rejected file never becomes a campaign.
+. The engine syncs map, units, cities, civilizations, technologies, human
+  seats, visibility, pause and result to the store; the UI refreshes the
+  canvas/selectors.
 
 A cancelled picker changes nothing.
 
@@ -113,7 +182,7 @@ has no library or *Continue* card: saving stays inside the game.
   From the setup wizard, start a game first and use `Ctrl+L` or `GAME ▸ Load Game`.
 * **Save current game** — write the running game into the library under a
   name of the player's choosing.
-* **Export** — download a campaign as a `.json` file (the raw V5 blob).
+* **Export** — download a campaign as a `.json` file (the raw V6 blob).
 * **Import from file** — read a `.json` file and add it to the library.
 * **Delete** — remove a campaign from the device.
 
@@ -121,75 +190,272 @@ The panel works with no network: the library is on the device.
 
 === Keyboard Shortcuts
 
-* `Ctrl+S` — save the manual slot (and toast *"Game saved locally."*).
-* `Ctrl+L` — load the manual slot (and toast *"Game loaded from the local
-  save."*).
+* `Ctrl+S` — save the manual slot. The handler awaits `writeCampaign()` and
+  only then toasts *"Game saved locally."*
+* `Ctrl+L` — hydrate the campaign library, then load the manual slot and
+  toast *"Game loaded from the local save."*
 
-Both are handled in `App.tsx`'s keydown handler.
+Both are handled in `App.tsx`'s keydown handler. Hydration matters: after a
+page reload the facade's in-memory map is empty until IndexedDB has been read.
 
 === Save File Format
 
-Save files are plain JSON with the following structure:
+Save files are plain JSON. Version 6 is:
 
 [source,json]
 ----
 {
-  "version": 5,
-  "timestamp": 1717539200000,
+  "version": 6,
+  "timestamp": 1763654321000,
   "gameSettings": {
     "fixedAlliances": true,
     "teamAssignments": [0, 0, 1],
-    ...
+    "humanPlayerIds": [0],
+    "mapWidth": 80,
+    "mapHeight": 50,
+    "...": "the rest of GameSettings"
   },
+  "devMode": false,
+  "rngState": 123456789,
+  "disasterRngState": 987654321,
+  "commandSeqs": { "0": 42 },
   "currentTurn": 42,
   "currentYear": -3200,
   "activePlayer": 0,
-  "map": {
-    "width": 50,
-    "height": 40,
-    "tiles": [ ... ],
-    "visibility": [ ... ],
-    "revealed": [ ... ]
+  "phase": "UNIT_MOVEMENT",
+  "roundNumber": 41,
+  "humanCivId": 0,
+  "humanVisibility": [ true, false, "..." ],
+  "humanExplored": [ true, true, "..." ],
+  "map": { "width": 80, "height": 50, "tiles": [ "..." ] },
+  "units": [ "..." ],
+  "cities": [ "..." ],
+  "civilizations": [ "..." ],
+  "technologies": [ "..." ],
+  "playerStorage": {
+    "0": {
+      "civilizationId": 0,
+      "visibility": [ "..." ],
+      "explored": [ "..." ],
+      "lastKnownUnits": [["enemy_1", { "..." : "..." }]],
+      "lastKnownCities": [],
+      "enemyLocations": [],
+      "scoutZones": [],
+      "turnData": { "aiState": { "..." : "..." } }
+    }
   },
-  "units": [ ... ],
-  "cities": [ ... ],
-  "civilizations": [ { "id": 0, "teamId": 0, ... }, ... ],
-  "technologies": [ ... ]
+  "scoutDiscoveries": { "0": [ "..." ] },
+  "scoutMemoryRound": 41,
+  "diplomacyRelations": [ "..." ],
+  "diplomacyEvents": [ "..." ],
+  "diplomacyContact": [ "0_1" ],
+  "diplomacyEmbassies": [ "0_1" ],
+  "warExhaustion": [[0, 12], [1, 4]],
+  "proposalSequence": 87,
+  "unitLedger": { "0": { "lost": 3, "disbanded": 1 } },
+  "unitPaths": { "warrior_0_1": [{ "col": 10, "row": 12 }] },
+  "idCounters": {
+    "generic": [["unit", 12]],
+    "units": [["0:warrior", 7]],
+    "cities": [[0, 4]]
+  },
+  "victory": { "isGameOver": false, "result": null },
+  "ai": { "..." : "caravan/naval/research memories" },
+  "autoProduction": { "..." : "settler memory and doctrine caches" },
+  "aiEconomic": { "reconcileStreaks": [[0, 2]] },
+  "teamCoordinator": { "..." : "war plans, pins, defense directives" },
+  "nomads": { "..." : "the whole tribe" }
 }
 ----
 
+The classes below are the contract for what may be persisted. A field that
+does not fall into *authoritative* and is not derivable from one of these
+values must be treated as a bug: either it belongs in the save, or it must be
+removed from the engine.
+
+[cols="1,1,3", options="header"]
+|===
+|Class |Fields |Rule
+
+|Authoritative
+|`gameSettings`, `devMode`, `currentTurn`, `currentYear`, `activePlayer`,
+`phase`, `roundNumber`, `map`, `units`, `cities`, `civilizations`,
+`technologies`, `playerStorage`, `diplomacy*`, `warExhaustion`,
+`proposalSequence`, `unitLedger`, `scoutDiscoveries`, `unitPaths`,
+`idCounters`, `victory`, `ai`, `autoProduction`, `aiEconomic`,
+`teamCoordinator`, `nomads`, RNG states, command sequences
+|Restored exactly. Sets/Maps are stored as arrays and rehydrated.
+
+|Derived
+|`humanVisibility`, `humanExplored`, `map.visibility`, `map.revealed`,
+`map.tiles[].visible/explored`
+|Rebuilt from authoritative state or the map dimensions. `map.visibility`
+and `map.revealed` are deliberately not written: they are a second copy of
+the human storage and made load→save non-idempotent.
+
+|Transient
+|Tick deadlines / `currentTick`, `sdiEngagements`, `lastAutoEndSummary`,
+`autoEndCheckCounter`, `callToArmsAsked`, per-round AI planning caches,
+`pendingWorksSettler`, `ProductionROIMemory` (not instantiated)
+|Never written. Loading starts them empty. A transient field must not change
+the outcome of a command; if it does, it is authoritative and must move into
+the save.
+|===
+
+==== Sets and references
+
+JSON silently turns a `Set` into `{}` and an object reference into a second
+copy. The loader therefore normalises:
+
+* `Civilization.warWith` → `Set<number>`; after diplomacy is restored it is
+  rebuilt from the authoritative relation table (war pairs only).
+* `Unit._blockedSettlementTargets` / `_blockedScoutTargets` → `Set<string>`.
+* `City.workingTiles`, `City.userAssignedTiles`, `City.supportedUnitIds` →
+  `Set<string>`.
+* `Civilization.capital` is saved as `capitalId`, then relinked to the exact
+  `City` object in `cities`. A capital the save named but whose city is gone
+  is repaired through `GovernmentManager.ensureCapital()`; a civ that had no
+  capital keeps none.
+* Defeated units are dropped. Their removal timer is a closure and cannot be
+  serialized; keeping the corpse would leave it on the board forever. Cargo,
+  embark and fishing/trade-route references to units or cities that no longer
+  exist are cleared.
+* AI unit missions, team claims and nomad camp rosters are pruned against the
+  loaded unit/city ids, so a stale id can never attach to a future unit.
+
+=== Load sequence
+
+`GameEngine.loadGame()` (and `loadGameJSON()` for imported files) runs the
+following ordered sequence:
+
+. *Parse and validate* the envelope (`validateSaveData`) and the engine
+  invariants (map tile count, unique unit/city/civ ids, at least one civ).
+  Nothing is mutated on failure.
+. *Quiesce*: bump the monotonic load epoch, pause, clear tick deadlines, and
+  wait (bounded) for `TurnManager.waitForIdle()`. In-flight AI turns and GoTo
+  walks check the epoch after every `await` and stop.
+. *Reset* every per-game manager, including AI memories, production caches,
+  team directives, nomads, turn queue, paths, tick state and id counters.
+. *Restore scalars*: settings, dev mode, RNG streams, command sequences,
+  turn/year/player/phase/round.
+. *Restore the world*: map and grid, units, cities, civilizations,
+  technologies.
+. *Normalise references*: capitals, Sets, war lists, corpses, cargo/route
+  references.
+. *Teams*: configure from `gameSettings`, apply to civilizations.
+. *Diplomacy*: initialize, restore relations/events/contact/embassies, war
+  exhaustion and proposal sequence, apply locked-team invariants, rebuild
+  `warWith`.
+. *Victory*: restore `GameResult` and `isGameOver`.
+. *Player storage*: resize fog arrays to the real map, copy saved cells,
+  restore maps/turn data, share team vision.
+. *Scout memory*, then GoTo paths for live units only.
+. *Turn manager* and a freshly reset unit queue for the active player.
+. *Team coordinator*, AI manager, auto-production, AI economy.
+. *Nomads*: v6 restores the tribe; v1–v5 keep the old wipe.
+. *Id counters*, then the human fog overlay with the map's real stride.
+. *Finalize*: mark initialized; running games unpause, finished games stay
+  paused. Sync map/units/cities/civs/techs, human seats, view player,
+  `devMode`, pause state, phase, result and winner to the store. In hotseat,
+  both the saved fog overlay and the restored `viewPlayer` follow the active
+  human seat.
+
+If any step after the reset throws, the catch path resets to an empty,
+uninitialized engine and writes the reason to `getLastLoadError()`. It never
+leaves a half-loaded world. A validation failure before the reset leaves the
+running game untouched.
+
 === Save format versions
 
-[cols="1,3", options="header"]
+[cols="1,4", options="header"]
 |===
 |Version |Changes
 
 |1
 |Initial format.
 
-|2–4
-|Earlier diplomacy/economy additions. No team fields.
+|2
+|Per-player storage, scout memory, diplomacy relations/events, GoTo paths.
+
+|3
+|Banked science, multi-unit cargo (`cargoUnitIds`).
+
+|4
+|Diplomacy opinion ledger; embassies.
 
 |5
-|Fixed alliances: `gameSettings.fixedAlliances`, `gameSettings.teamAssignments` and `civilizations[].teamId`.
+|Fixed alliances: `gameSettings.fixedAlliances`, `gameSettings.teamAssignments`
+and `civilizations[].teamId`.
+
+|6
+|Complete state: `devMode`, id counters, victory result, war exhaustion,
+proposal sequence, engine-level AI memories, production caches, team
+coordinator directives, the whole nomad tribe, and Set/Map normalization.
+Defeated corpses are dropped on load.
 |===
 
-Versions 1–4 load as free-for-all. A version-5 save with
-`fixedAlliances: false` (or an invalid team assignment) also loads as
+Versions 1–5 load with defaults for the v6 blocks. A v5 save with nomads
+keeps the historical wipe (no state block exists to reconstruct them). A v5
+save with `fixedAlliances: false` (or an invalid team assignment) loads as
 free-for-all. See link:FIXED_ALLIANCES.adoc[Fixed Alliances].
 
 [NOTE]
 ====
-The version gate now lives in exactly one place:
-`isSupportedSaveVersion()` in `packages/shared/types/saves.ts`. The engine's
-`loadGame()` and the file picker both call it, so they can no longer drift
-apart.
-
-This fixed a long-standing bug: the picker used to accept versions 1–3 while
-the engine wrote version 5, which meant *a save written by this build could
-not be loaded back through the menu*. Known limitation as of 2026-11-07,
-fixed as of 2026-11-20.
+The version gate lives in exactly one place:
+`isSupportedSaveVersion()` in `packages/shared/types/saves.ts`. The engine,
+the file picker and the campaign metadata reader all call it. The same module
+now also owns `validateSaveData()` / `validateSaveJSON()`, so the picker and
+the engine cannot disagree about what a complete save is.
 ====
+
+=== Browser persistence
+
+* `getBrowserSaveStore()` is a synchronous `SaveStore` facade over IndexedDB.
+  Its in-memory map is empty until `hydrate()` has run, which is why every
+  load path (including `Ctrl+L`) calls `hydrate()` first.
+* A deliberate save (`Ctrl+S`, the GAME menu, campaign save/import) uses
+  `writeCampaign()` and awaits it. Success is shown only after the write
+  reached IndexedDB/localStorage. `set()` remains fire-and-forget for the
+  autosave.
+* `flush()` rejects if any dirty key still could not be written. Autosave
+  callers catch and log; the key stays dirty for the next attempt.
+* The localStorage fallback rethrows write errors instead of swallowing
+  them. Quota exhaustion still steps IndexedDB down to localStorage and
+  announces it.
+* An imported file is validated and loaded from its blob *before* it is
+  written to the library, so a save the engine rejects never becomes a
+  campaign.
+
+[[server-persistence]]
+=== Server persistence
+
+`GameRoom` accepts a `SaveStore`; `RoomManager` injects a durable one:
+
+* `PG_URL` set → Postgres for rooms, saves and events.
+* Otherwise → SQLite (`better-sqlite3`) via `SqlitePersistence.saveStoreFor(roomId)`.
+* `new GameRoom(...)` without a store → `InMemorySaveStore` (tests and
+  throwaway rooms only; saves die with the process).
+
+The room enables the deterministic tick clock, then loads `civ1_savegame`.
+The load resets `currentTick` to zero and drops pending deadlines: they are
+closures, not data. The autosave cadence restarts from tick 0. `flushSave()`
+and `GET /state` use the same save blob as the browser; `/load` and `/save`
+now return the engine's failure reason.
+
+=== Determinism and exclusions
+
+* The gameplay RNG state and the disaster RNG state are restored exactly, so
+  the same save plus the same commands replays identically.
+* Unit/city id counters are restored, so a dead suffix is never reused after
+  a load. Saves before v6 only have the live-id floor.
+* Tick deadlines are not serialized. A corpse is dropped at load rather than
+  restored without its timer.
+* SDI per-round engagement counters, auto-end trace counters, one-call
+  production scratch and `callToArmsAsked` are pacing/UI state and restart.
+* The barbarian “Forge of War” plan is recomputed; it is a read-out, not an
+  order.
+* `ProductionROIMemory` exists but is not instantiated by the engine, so it
+  has no state to persist yet.
 
 === Offline behaviour
 
@@ -213,6 +479,207 @@ fixed as of 2026-11-20.
   limited.
 * A save written by a *newer* format version is rejected by both the engine
   and the file picker.
+* A pre-v6 save cannot restore nomads, AI memories or team directives that it
+  never contained. Those fields start empty (nomads are wiped, as before).
+
+[[current-state-flaws]]
+=== Current implementation state and flaws
+
+This section is the audit trail for the v6 work: what was broken, what the
+failure was, and what the current code does about it.
+
+[cols="1,2,1", options="header"]
+|===
+|ID |Finding and failure |Status
+
+|A1
+|`Set` fields (`warWith`, blocked settler/scout targets, city tile sets,
+`supportedUnitIds`) serialized as `{}`; AI guards silently dropped memory.
+|*Fixed.* Arrays in, `Set`s out.
+
+|A2
+|City `workingTiles` / `userAssignedTiles` were the only Sets rehydrated.
+|*Fixed.* All Sets normalised in one place.
+
+|A3
+|`civ.capital` was saved as a nested copy; after load it was not the city in
+`cities`.
+|*Fixed.* `capitalId` + relink by identity.
+
+|A4
+|Id counters were not saved; a dead unit/city suffix could be reused.
+|*Fixed.* v6 stores generic/per-unit/per-city counters.
+
+|A5
+|Fog arrays were allocated at the default 80×50 but indexed with the real
+map width.
+|*Fixed.* Allocation and load resize use `map.width × map.height`.
+
+|A6
+|Defeated units were saved during the 1.5 s corpse window with no removal
+timer after load.
+|*Fixed.* Corpses are dropped and their stale cargo/embark refs cleared.
+
+|A7
+|`currentTick` / deadline closures were lost on server restore.
+|*Intentional.* Deadlines are closures. Tick resets to 0 and is documented.
+
+|B1
+|Diplomacy war exhaustion was cleared and never restored.
+|*Fixed.* Saved as `warExhaustion`.
+
+|B2
+|Proposal sequence restarted at 0 after every load.
+|*Fixed.* Saved as `proposalSequence`.
+
+|B3
+|`callToArmsAsked` pacing cooldown restarted.
+|*Intentional transient.* Documented.
+
+|B4
+|Caravan, naval, settler and economic AI memories leaked across a load; no
+reset existed.
+|*Fixed.* Export/restore/reset on each owner, with reference pruning.
+
+|B5
+|Victory/end state was not saved; loading a finished game resurrected it.
+|*Fixed.* `victory.isGameOver` + `GameResult`; loaded games stay completed
+and paused.
+
+|B6
+|`devMode` was not in `GameSettings`, so engine visibility was wrong after
+load.
+|*Fixed.* Saved at the top level and synced to store settings.
+
+|B7
+|Pause state was not normalised; loading from the pause menu could freeze the
+game.
+|*Fixed.* Running games load unpaused, finished games load paused; the store
+gets `setGamePaused()`.
+
+|B8
+|Team coordinator directives (war plan, pins, defense) were reset.
+|*Fixed.* Full state saved; claims/defense recomputed next round; dangling
+unit/city refs pruned.
+
+|B9
+|Nomads were deliberately wiped, deleting the horde, camp, treasury and
+routes.
+|*Fixed in v6.* Whole tribe restored and sanitised. v1–v5 keep the wipe.
+
+|B10
+|`BarbarianManager.plan` was lost.
+|*Intentional transient.* Recomputed read-out.
+
+|B11
+|Auto-end summary/counter and SDI engagement counters were not reset.
+|*Fixed.* Cleared on load; they are UI/pacing state.
+
+|C1
+|Load reset only part of the engine; AI, production, barbarians, round
+manager and id counters leaked.
+|*Fixed.* `resetForLoad()` covers the same set as new game/restart plus the
+new managers.
+
+|C2
+|`TurnManager.restoreState` left deferred start/advance and in-flight flags.
+|*Fixed.* Cleared on restore and in `reset()`.
+
+|C3
+|Old GoTo paths and per-civ unit queues survived.
+|*Fixed.* `GoToManager.reset()`, `roundManager.reset()` and
+`UnitTurnQueue.reset()` run before restore.
+
+|C4
+|The round-number restore block was a no-op comment.
+|*Fixed.* Removed; the real restore is explicit.
+
+|C5
+|Only the version was validated; malformed saves threw mid-load.
+|*Fixed.* Envelope + engine invariant validation before mutation, rollback
+on failure, `getLastLoadError()`.
+
+|C6
+|`isInitialized` was set before the load could still fail.
+|*Fixed.* Set only in the finalize step.
+
+|C7
+|A load could race an in-flight AI turn or GoTo walk.
+|*Fixed.* Load epoch, bounded `waitForIdle()`, epoch checks after every
+await.
+
+|C8/C9/C10
+|Store sync omitted human seats, view player, dev mode, pause and the
+finished phase; it always forced `playing` and cleared the result.
+|*Fixed.* Full atomic sync including `gamePhase`, `gameResult`, `winner`,
+`humanPlayerIds`, `viewPlayer`, `devMode`, `setGamePaused`.
+
+|D1
+|Ctrl+L read the in-memory facade without `hydrate()`, so it found no save
+after a page reload.
+|*Fixed.* Every load path hydrates first.
+
+|D2
+|Manual save toasted success before the write reached the disk.
+|*Fixed.* Manual paths await `writeCampaign()`/`flush()` and surface failure.
+
+|D3
+|The localStorage fallback swallowed write errors.
+|*Fixed.* It rethrows; `flush()` rejects while dirty keys remain.
+
+|D4
+|Imported files were written to the library before engine validation.
+|*Fixed.* `loadGameJSON()` validates/loads from the blob first.
+
+|D5
+|The server's default `InMemorySaveStore` was undocumented.
+|*Documented.* Production uses Postgres or SQLite; in-memory is the
+`GameRoom` fallback.
+
+|D6
+|Server load lost tick-scheduled work.
+|*Documented.* Deadlines are transient; the room restarts the clock and
+autosave cadence.
+
+|D7
+|No failure reason was exposed.
+|*Fixed.* `getLastLoadError()` / `getLastSaveError()`; server logs and
+`/load`/`/save` responses include it.
+|===
+
+=== Test matrix
+
+[cols="1,3", options="header"]
+|===
+|Suite |Coverage
+
+|`tests/saveLoad.test.ts`
+|Fog overlay, turn/round/player, units, GoTo paths, city tile Sets, nomad
+restore and the v5 wipe contract.
+
+|`tests/saveLoadMatrix.test.ts`
+|Specialists, governor, pins, trade routes, purchases, captures, capital id,
+unit work/fishing/cargo/fortify, research, banked science, diplomacy war.
+
+|`tests/saveLoadV6.test.ts`
+|Set rehydration, capital identity, v5→v6 defaults, exact v6 round-trip,
+corpse drop, finished-game restore, id reuse, custom-map fog, war exhaustion,
+proposal sequence, `warWith` rebuild, malformed-save rollback, devMode/human
+seats/pause, load-epoch AI abort, AI memory + pruning, team directives,
+browser write failure, nomad reference sanitation.
+
+|`tests/determinism.test.ts`
+|RNG stream resumption, deterministic ids, tick clock.
+
+|`tests/pwa/offlineRoundTrip.test.ts`
+|Exact offline round trip, version gate, named campaigns.
+
+|`tests/pwa/saveFormat.test.ts`
+|Version range and metadata contract.
+
+|`tests/teams/teamSaveLoad.test.ts`
+|Fixed alliances, stale teammate war repair, shared vision, v4 free-for-all.
+|===
 
 == Leader Portraits
 
@@ -302,14 +769,75 @@ The following files were modified or created:
 |===
 | File | Change
 
-| `src/App.tsx` | `handleSaveGame` (downloads the `.json` save file) and `handleLoadGame` (opens the file picker), handed to `GameMenuSheet` as `onSaveGame` / `onLoadGame`. Previously these were stubs logging to console.
-| `src/components/ui/GameModals.tsx` | Added `leaderName` prop to the `LeaderPortrait` calls in the Diplomacy modal (the Audience dialog passes it too).
-| `README.adoc` | Added Documentation section linking to `doc/save-load-system.adoc`.
+| `packages/shared/types/saves.ts`
+| Version 6, `validateSaveData()` / `validateSaveJSON()`.
+
+| `packages/shared/game/engine/GameEngine.ts`
+| v6 serialization, validation/rollback, ordered restore, Set/Map
+normalisation, capital relink, corpse drop, map-sized fog, id counters,
+victory, devMode, load epoch and error reporting.
+
+| `packages/shared/game/engine/AI/SettlerMemory.ts`, `CaravanMemory.ts`,
+`NavalPatrolMemory.ts`
+| Plain-JSON export/restore for their Maps/ledgers.
+
+| `packages/shared/game/engine/AI/SettlerGovernor.ts`,
+`CaravanGovernor.ts`, `AIManager.ts`, `AIEconomicManager.ts`,
+`TeamCoordinator.ts`
+| Export/restore/reset and post-load reference pruning.
+
+| `packages/shared/game/engine/AutoProduction.ts`
+| Settler memory and doctrine-cache persistence; full reset.
+
+| `packages/shared/game/engine/nomad/NomadManager.ts`, `NomadAI.ts`
+| Whole-tribe snapshot/restore and stance persistence; old saves still wipe.
+
+| `packages/shared/game/engine/DiplomacyManager.ts`
+| War-exhaustion and proposal-sequence export/restore.
+
+| `packages/shared/game/engine/VictoryManager.ts`
+| Keeps the `GameResult`; restores a finished game.
+
+| `packages/shared/game/engine/TurnManager.ts`, `UnitTurnQueue.ts`,
+`GoToManager.ts`
+| Transient flags, queue and path resets; bounded idle wait.
+
+| `packages/web/src/App.tsx`
+| Ctrl+S/Ctrl+L await persistence/hydration; import via `loadGameJSON()` before
+storing; fresh-campaign load preserves the finished phase.
+
+| `packages/web/src/pwa/browserSaveStore.ts`
+| Flush failures reject; reads prefer unflushed memory; page-hide/autosave
+failures are caught.
+
+| `packages/web/src/pwa/saveFile.ts`
+| Uses the shared envelope validator; adds the `invalid-save` reason.
+
+| `packages/server/src/room.ts`, `packages/server/src/transport.ts`
+| Logs the engine's reason and returns it from `/load`/`/save`.
+
+| `tests/helpers/world.ts`
+| Optional custom map dimensions.
+
+| `tests/saveLoad.test.ts`, `tests/pwa/offlineRoundTrip.test.ts`,
+`tests/pwa/saveFormat.test.ts`, `tests/teams/teamSaveLoad.test.ts`
+| v6 expectations and nomad-restore contract.
+
+| `README.adoc`
+| Documentation link.
+
+| Older history: `src/App.tsx` menu save/load and `GameModals.tsx` leader
+`leaderName` prop.
+| Kept for context.
 |===
 
 .Created files
 |===
 | File | Description
 
-| `doc/save-load-system.adoc` | This documentation file.
+| `doc/save-load-system.adoc`
+| This documentation file.
+
+| `tests/saveLoadV6.test.ts`
+| Regression matrix for the v6 gaps.
 |===
