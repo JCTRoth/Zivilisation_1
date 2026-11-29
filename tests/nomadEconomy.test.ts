@@ -270,6 +270,48 @@ describe('Nomads — the war chest', () => {
     expect(checked, 'a quiet round after the partner fell').toBe(true);
   });
 
+  it('no route is signed with a city no nomad unit ever visited', async () => {
+    const { w, engine, events } = await world();
+    const spot = w.landNear(10, 10, 8);
+    w.settle('Haven', spot.col, spot.row, 0, 1);
+    const nm = engine.nomadManager;
+    nm.processRound(4); // spawn
+    const camp = nm.campTile!;
+
+    // A bazaar on the road toward a far city — nobody has walked there yet.
+    const farTile = ringTile(engine, camp, NOMAD_CARAVAN_MIN_JOURNEY);
+    const far = w.settle('Far', farTile.col, farTile.row, 1, 1);
+    const bazaar = engine.createUnit(NOMAD_CIV_ID, UNIT_TYPES.NOMAD_CARAVAN, camp.col, camp.row)!;
+    const riding = nm as unknown as {
+      caravans: Array<{
+        unitId: string; targetCityId: string; blockedRounds: number; ageRounds: number;
+      }>;
+      deliverRoute(index: number, unitId: string, city: typeof far): void;
+    };
+    riding.caravans.push({
+      unitId: bazaar.id, targetCityId: far.id, blockedRounds: 0, ageRounds: 0,
+    });
+
+    // Delivery bookkeeping against a city the tribe has never reached:
+    // the target was PICKED, but no nomad stood there — so there is no route,
+    // no news, and the wagon stays on the road (unconsumed).
+    riding.deliverRoute(0, bazaar.id, far);
+    expect(nm.routes).toHaveLength(0);
+    expect(eventsOf(events, 'NOMAD_ROUTE')).toHaveLength(0);
+    expect(riding.caravans).toHaveLength(1);
+    expect(caravans(engine)).toHaveLength(1);
+
+    // Now let them REALLY visit: the bazaar stands beside the city.
+    const beside = ringTile(engine, far, 1);
+    bazaar.col = beside.col;
+    bazaar.row = beside.row;
+    riding.deliverRoute(0, bazaar.id, far);
+    expect(nm.routes).toHaveLength(1);
+    expect(nm.routes[0]).toMatchObject({ partnerCityId: far.id, partnerCivId: 1 });
+    expect(eventsOf(events, 'NOMAD_ROUTE')).toHaveLength(1);
+    expect(caravans(engine), 'the delivered caravan is spent').toHaveLength(0);
+  });
+
   it('a bazaar refuses the short road: the far partner comes first', async () => {
     const { w, engine } = await world();
     const spot = w.landNear(10, 10, 8);

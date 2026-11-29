@@ -94,8 +94,8 @@ modal is open):
 | Hire the riders you met | **only the units standing with you** (beside your city or beside your unit) — build cost × **5** × clan factor × the refusal penalty; the payment lands in **their** chest. The rest of the tribe keeps its tents |
 | Pass in peace | departure after 6 rounds instead of 20 — and refusals accumulate; it also releases a standing *stay* |
 | Tell them to stay / Let them ride on | the **only** thing that keeps a camp standing past its window — no route, gift or deal does. Tabled at arrival and at the farewell; only this door (or an angry tribe) ends it |
-| Give them more food | tabled when the camp is fed to capacity: one point funds **two more riders**, and it is their ask that unlocks the grant |
-| Withdraw their supply | the riders the point no longer funded leave the camp and wander off; half the time the hand is remembered as closed (a refusal — past the tolerance, hostility) |
+| Give them more food | tabled when the camp is fed to capacity: one point funds **two more riders**, and it is their ask that unlocks the grant. The ration starts at `NOMAD_CAMP_FOOD_MIN` (1) — arriving does not supply them |
+| Withdraw their supply | **only after you actually granted food** — you cannot take back what you never gave; without a grant the camp can only be asked to ride on. The riders the point no longer funded leave the camp and wander off; half the time the hand is remembered as closed (a refusal — past the tolerance, hostility) |
 
 **What a camp costs you while it stands**: a visiting camp within reach of a
 city is fed **per pair** — the first two riders eat `NOMAD_CAMP_FOOD_COST` (1)
@@ -148,7 +148,7 @@ locked until you are standing with them.
 |---|---|---|
 | `neutral` | the default; a tolerated refusal | nothing |
 | `friendly` | any deal, or a gift from the plea | **one return visit** +30 rounds — same clan, and their promised chart of the world (radius 14) arrives **at the meeting** |
-| `angry` | first blood (a camp unit hurt or missing), or refusals past the clan's tolerance | 12 rounds of raids — attack what they reach, steal 15% of the treasury (5–30) every 3 rounds — plus **bribes**; never a return |
+| `angry` | first blood (a camp unit hurt or missing), or refusals past the clan's tolerance | 12 rounds of raids — attack what they reach, steal 15% of the treasury (5–30) every 3 rounds — plus **bribes**; never a return. A **garrison on the city tile** holds the stores (`cityGarrisoned`): no theft, no cooldown spent. A raid that lands is a **blocking audience at that city**, camera panned there (`NOMAD_RAID` carries `col`/`row`) |
 
 Faction tolerances: Bedouin 3, Sámi 2, Mongol 1.
 
@@ -182,7 +182,10 @@ barbarians are friends. When the barbarians **take a city**, the tribe
 strikes camp and moves in beside it (`onBarbariansTookCity` → migration),
 and the friendship route opens **only once a camp actually stands there** —
 a route to a city nobody visited is exactly what the map-action rule forbids
-— unless angry (revenge first).
+— unless angry (revenge first). The same `hasNomadAtCity` gate sits on both
+route paths: a bazaar signs its route only from a tile beside the partner,
+and a camp record whose riders are gone signs nothing even if its tents are
+re-pitched on the map.
 
 ## Tests & docs
 

@@ -390,7 +390,7 @@ describe('Nomads — the route', () => {
       }
       expect(reoffered, 'a camp at your gate never stays without a dialog').toBe(true);
       const second = eventsOf(h.events, 'NOMAD_PARLEY').at(-1)!;
-      expect(second.data.choices.map((c: any) => c.id)).toEqual(['hire', 'stay', 'supply', 'withdraw', 'farewell']);
+      expect(second.data.choices.map((c: any) => c.id)).toEqual(['hire', 'stay', 'supply', 'farewell']);
     } finally {
       spy.mockRestore();
     }

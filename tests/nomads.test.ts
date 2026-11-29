@@ -102,6 +102,19 @@ function leaveGate(engine: Engine): void {
 }
 
 /**
+ * A grant (`supply`) is not an ANSWER: the audience closes without starting
+ * the farewell, so bring the envoy back to re-table the doors against the
+ * new ration.
+ */
+function reopenParley(nm: unknown, round: number): void {
+  const m = nm as {
+    camps: Array<unknown>;
+    emitParley: (camp: unknown, second: boolean, round: number) => void;
+  };
+  m.emitParley(m.camps[0], false, round);
+}
+
+/**
  * THE REAL RIDE: a departed group does not vanish off the map — its tents
  * are down and its riders are on the road to the next court (or already
  * camped there), in the open the whole way. What must never hold is a camp
@@ -538,10 +551,11 @@ describe('Nomads — the race and the departure', () => {
     const camp = nm.camps[0];
     expect(camp).toBeDefined();
 
-    // One point funds two mouths; three riders are over it — so they ask.
-    // The audience on the table was tabled before the ration was cut, so wait
-    // for the envoy's next offer (the witness is still standing there).
-    camp.foodAllowance = 1;
+    // Nobody granted food: the ration is the standing minimum (1 point =
+    // two mouths) however big the horde is. Three riders are over it, so
+    // they ask; there is nothing to take back. Wait for the envoy's next
+    // offer (the witness is still standing there).
+    expect(camp.foodAllowance).toBeUndefined();
     for (let r = NOMAD_TRIGGER_ROUND + 2; r <= NOMAD_TRIGGER_ROUND + 6; r++) {
       nm.processRound(r);
     }
@@ -557,7 +571,7 @@ describe('Nomads — the race and the departure', () => {
     expect(camp.unitIds.length).toBe(3);
   });
 
-  it('withdrawing the supply strands the riders it no longer funds', async () => {
+  it('withdrawing a GRANTED supply strands the riders it no longer funds', async () => {
     const h = await world();
     h.settle();
     meetCamp(h.engine, h.events);
@@ -570,12 +584,24 @@ describe('Nomads — the race and the departure', () => {
     const camp = nm.camps[0];
     expect(camp).toBeDefined();
 
-    // The standing ration (materialised from three riders = two points) is
-    // above the minimum, so the withdrawal is on the table.
+    // Nobody gave them food: however big the horde, it has no supply to
+    // take back. The withdraw door is not tabled — asking them to ride on
+    // (`pass`) is the only way to be rid of them.
+    const first = eventsOf(h.events, 'NOMAD_PARLEY').at(-1)!.data.choices
+      .map((c: { id: string }) => c.id);
+    expect(first).not.toContain('withdraw');
+    expect(first).toContain('pass');
+    expect(nm.resolveParley('withdraw').ok).toBe(false);
+    expect(camp.unitIds.length).toBe(3);
+
+    // The player grants one point: two more mouths are funded now.
+    expect(nm.resolveParley('supply').ok).toBe(true);
     expect(camp.foodAllowance).toBe(2);
+    expect(camp.unitIds.length).toBe(3); // the grant itself adds no rider
+    reopenParley(nm, NOMAD_TRIGGER_ROUND + 5);
+
     const before = camp.unitIds.length;
     const refusalsBefore = nm.refusals;
-
     const spy = vi.spyOn(Math, 'random').mockReturnValue(0.999); // not the bad day
     try {
       expect(nm.resolveParley('withdraw').ok).toBe(true);
@@ -589,7 +615,7 @@ describe('Nomads — the race and the departure', () => {
     expect(nm.isAngry).toBe(false);
   });
 
-  it('taking their food away half the time is remembered as a closed hand', async () => {
+  it('taking a GRANTED supply away half the time is remembered as a closed hand', async () => {
     const h = await world();
     h.settle();
     meetCamp(h.engine, h.events);
@@ -599,7 +625,9 @@ describe('Nomads — the race and the departure', () => {
       refusals: number;
     };
     const camp = nm.camps[0];
+    expect(nm.resolveParley('supply').ok).toBe(true); // nothing to take before a grant
     expect(camp.foodAllowance).toBe(2);
+    reopenParley(nm, NOMAD_TRIGGER_ROUND + 5);
     const refusalsBefore = nm.refusals;
 
     const spy = vi.spyOn(Math, 'random').mockReturnValue(0.01); // the bad day
@@ -772,6 +800,42 @@ describe('Nomads — moods, return visits and settlements', () => {
     expect(nm.visits).toBe(1);
   });
 
+  it('troops in the city hold the stores — no nomad plunder', async () => {
+    const { engine, events, settle } = await world();
+    settle();
+    const city = engine.cities.find((c) => c.civilizationId === 0)!;
+    const nm = engine.nomadManager as unknown as {
+      raidCity: (
+        city: { id: string; name?: string; col: number; row: number; civilizationId: number },
+        humanId: number,
+        round: number,
+      ) => void;
+    };
+    engine.civilizations[0].resources.gold = 100;
+
+    // A living military unit of the city standing ON its tile is a garrison.
+    engine.units.push({
+      id: 'defender', type: 'warriors', civilizationId: 0,
+      col: city.col, row: city.row, movesRemaining: 1, maxMoves: 1,
+      health: 100, attack: 1, defense: 1, icon: '⚔️', orders: null, isDefeated: false,
+    });
+
+    nm.raidCity(city, 0, 30);
+    expect(engine.civilizations[0].resources.gold, 'the garrison held').toBe(100);
+    expect(eventsOf(events, 'NOMAD_RAID')).toHaveLength(0);
+
+    // They march off: the very same raid now reaches the stores, and the news
+    // carries the city's tile so the UI can take the camera there.
+    engine.units = engine.units.filter((u) => u.id !== 'defender');
+    nm.raidCity(city, 0, 31);
+    expect(engine.civilizations[0].resources.gold, 'the stores were emptied').toBeLessThan(100);
+    const raided = eventsOf(events, 'NOMAD_RAID');
+    expect(raided).toHaveLength(1);
+    expect(raided[0].data).toMatchObject({
+      city: city.name, col: city.col, row: city.row,
+    });
+  });
+
   it('beyond their patience: the proud clan turns hostile on the second refusal', async () => {
     // Clan index floor(0.4 * 3) = 1 → the Mongols, tolerance 1: the FIRST pass
     // is tolerated, the SECOND ends the parley as hostility — deterministic
@@ -801,7 +865,7 @@ describe('Nomads — moods, return visits and settlements', () => {
       });
       nm.processRound(9);
       const second = eventsOf(events, 'NOMAD_PARLEY').at(-1);
-      expect(second.data.choices.map((c: any) => c.id)).toEqual(['hire', 'stay', 'supply', 'withdraw', 'farewell']);
+      expect(second.data.choices.map((c: any) => c.id)).toEqual(['hire', 'stay', 'supply', 'farewell']);
 
       expect(nm.resolveParley('farewell').ok).toBe(true); // refusal #2 — beyond patience
       expect(nm.isAngry).toBe(true);

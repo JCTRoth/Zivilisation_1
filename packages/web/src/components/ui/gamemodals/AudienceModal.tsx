@@ -140,6 +140,8 @@ const AudienceModal: React.FC<AudienceModalProps> = ({
   // switch mid-game still works); every other audience keeps its sentence.
   const message = notice.leadKey
     ? t(notice.leadKey as TranslationKey)
+    : notice.kind === 'nomad' && notice.message
+    ? notice.message // a nomad event (the raid) speaks its own composed line
     : notice.mode === 'greeting'
     ? t('audience.noOffer' as TranslationKey, { leader: leaderName || t('gm.unknown' as TranslationKey) })
     : isTechExchange && notice.techOffered && notice.techRequested

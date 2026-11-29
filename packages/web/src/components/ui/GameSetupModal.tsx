@@ -579,7 +579,7 @@ function GameSetupModal({ show, onStart, onSettings, onHelp, online = true }: Ga
     if (!(target instanceof HTMLElement)) return true;
     // Controls routinely wrap their label in spans, so look up the tree, not
     // just at the pressed tag.
-    if (target.closest('button, select, input, textarea, a, label, option')) return true;
+    if (target.closest('button, select, input, textarea, a, label, option, summary')) return true;
     return !!target.closest(
       '.setup-civ-card, .setup-summary, .setup-nameplate, .setup-footer, .setup-dossier',
     );

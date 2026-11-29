@@ -131,14 +131,17 @@ the camp's clock stops while it stands, and only this door — or an angry
 tribe — ends it.
 
 |Give them more food
-|Tabled only when the camp is fed to capacity: one point covers **two more
+|Tabled when the camp is fed to capacity: one point covers **two more
 riders**, and it is their ask that unlocks the grant. Growth beyond the
-standing ration needs it.
+standing ration needs it. The ration starts at `NOMAD_CAMP_FOOD_MIN` (1) —
+a camp is never supplied just by arriving, however big the horde.
 
 |Withdraw their supply
-|The riders the point no longer funded leave the camp and wander off; half
-the time (`NOMAD_WITHDRAW_ANGER_CHANCE`) the hand is remembered as closed —
-a refusal, and past the clan's tolerance, hostility.
+|Tabled **only after the player actually granted food**: you cannot take
+back what you never gave. The riders the point no longer funded leave the
+camp and wander off; half the time (`NOMAD_WITHDRAW_ANGER_CHANCE`) the hand
+is remembered as closed — a refusal, and past the clan's tolerance,
+hostility. Without a grant the only way to be rid of them is *Pass in peace*.
 |===
 
 Whichever deal was struck (or none), the **camp remains a race**: from 16
@@ -360,7 +363,10 @@ the road for 40 is lost — no route, no refund.
 **six routes** (`routes + in-flight ≥ 6` refuses the build — a seventh
 city opens no seventh route). The route dies with its partner city, or the
 moment that city changes hands: conquer a nomad trade partner and you cut
-their income.
+their income. **A route opens only where a nomad unit really visits the
+city** (`hasNomadAtCity`): the bazaar that physically reaches it, or a camp
+that moves in beside the barbarians' conquest. A target merely picked on
+the map — or a camp record whose riders are gone — signs nothing.
 
 |Bought cities
 |A city the nomads bought pays **1 gold per head per turn** until it is
@@ -497,8 +503,12 @@ Bedouin: three).
 |**Raids** for 12 rounds: the camp wakes, attacks anything adjacent
 (`moveUnit`, `canUnitMoveTo`-gated so a wide river cannot stall the
 march), and at the gates steals **15% of the treasury (5–30 gold)** every
-3 rounds (`NOMAD_ANGRY`, `NOMAD_RAID`). Then the camp is gone — and anger
-never earns a return visit.
+3 rounds (`NOMAD_ANGRY`, `NOMAD_RAID`) — **but never from a city with troops
+on its tile**: a garrison holds the stores (and no raid cooldown is spent),
+so the raiders must fight it first. A successful plunder is a **blocking
+modal at that city** (`openAudience`, one line to read), with the camera
+taken there even when auto-camera is off — not a passing toast. Then the
+camp is gone — and anger never earns a return visit.
 |===
 
 == 4. Rules and boundaries
@@ -608,7 +618,9 @@ capture branch calls `nomadManager.onBarbariansTookCity(city)` (migration
 `NOMAD_CITY_OFFER` + `NOMAD_MONEY_REQUEST` (same audience machinery as
 `NOMAD_PARLEY`) / `NOMAD_BRIBE` / `NOMAD_ROUTE` / `NOMAD_STRATEGY` /
 `NOMAD_KNOWLEDGE` → `EngineEventHandlers` (localized toasts + store sync);
-`NOMAD_MIGRATED` → the chronicle's story card (`doc/STORY.adoc`)
+`NOMAD_RAID` → a blocking greeting audience at the raided city, camera
+panning there with story focus (`col`/`row` in the event); `NOMAD_MIGRATED`
+→ the chronicle's story card (`doc/STORY.adoc`)
 
 |Fog
 |`GameEngine.revealArea(col, row, radius, viewerId)` — the viewer

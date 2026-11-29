@@ -269,6 +269,24 @@ describe('Nomads — the barbarian friendship', () => {
     expect(nm.treasury - before).toBe(NOMAD_ROUTE_INCOME_BASE + Math.floor(3 / 2));
   });
 
+  it('a camp with no riders left opens no friendship route to a city nobody visited', async () => {
+    const { w, engine, events, nm } = await world();
+    nm.processRound(4); // spawn
+    const camp = nm.campTile!;
+    const near = freeTileNear(engine, camp, 4);
+    const town = w.settle('BarbTown', near.col, near.row, BARBARIAN_CIV_ID, 3);
+
+    // A camp record can outlive its riders. Re-pitching its tents on the map
+    // is bookkeeping, not a visit: with no living nomad unit anywhere there
+    // is nobody standing beside this conquest, so no route (and no news).
+    engine.units = engine.units.filter((u) => u.civilizationId !== NOMAD_CIV_ID);
+    nm.onBarbariansTookCity(town);
+
+    expect(nm.routes).toHaveLength(0);
+    expect(eventsOf(events, 'NOMAD_ROUTE')).toHaveLength(0);
+    expect(eventsOf(events, 'NOMAD_MIGRATED')).toHaveLength(0);
+  });
+
   it('an angry tribe keeps its revenge and stays put', async () => {
     const { w, engine, events, nm } = await world();
     vi.spyOn(Math, 'random').mockReturnValue(0.999);

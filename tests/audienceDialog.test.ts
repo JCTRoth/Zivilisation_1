@@ -185,4 +185,46 @@ describe('Audience screen', () => {
     expect(useGameStore.getState().uiState.activeDialog).toBe('audience');
     expect(useGameStore.getState().cameraPanRequest).toBe(before);
   });
+
+  it('a nomad raid opens a blocking card AT the raided city', () => {
+    useGameStore.setState({ cameraPanRequest: null });
+    engine.onStateChange('NOMAD_RAID', {
+      city: 'Haven', gold: 15, col: 7, row: 9, clan: 'sami',
+    });
+
+    const state = useGameStore.getState();
+    expect(state.uiState.activeDialog, 'a modal, never just a toast').toBe('audience');
+    expect(state.audienceNotice).toMatchObject({
+      civId: -1,
+      mode: 'greeting',
+      kind: 'nomad',
+      speaker: { id: 'sami', nameKey: 'nomad.chieftain' },
+    });
+    expect(state.audienceNotice?.message).toContain('Haven');
+    expect(state.audienceNotice?.message).toContain('15');
+    // The story-focus pan overrides auto-camera: the map part of the news is
+    // the point of showing the card in the first place.
+    expect(state.cameraPanRequest).toMatchObject({ col: 7, row: 9, keepZoom: false });
+  });
+
+  it('a raid tells nobody in an AI-vs-AI run', async () => {
+    const spectatorEngine = new GameEngine(null);
+    (spectatorEngine as any).sleep = () => Promise.resolve();
+    (spectatorEngine as any).isPaused = true;
+    await spectatorEngine.initialize({
+      numberOfCivilizations: 2,
+      mapType: 'CLOSEUP_1V1',
+      devMode: false,
+      startingGold: 100,
+    });
+    for (const civ of spectatorEngine.civilizations) civ.isHuman = false;
+    const spectatorRouter = new EngineEventRouter(spectatorEngine);
+    spectatorEngine.onStateChange = (type: string, data?: any) => spectatorRouter.handle(type, data);
+    useGameStore.setState({ cameraPanRequest: null });
+
+    spectatorEngine.onStateChange('NOMAD_RAID', { city: 'Haven', gold: 15, col: 7, row: 9 });
+
+    expect(useGameStore.getState().uiState.activeDialog).not.toBe('audience');
+    expect(useGameStore.getState().cameraPanRequest).toBeNull();
+  });
 });

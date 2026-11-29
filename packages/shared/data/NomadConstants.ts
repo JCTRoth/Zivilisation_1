@@ -145,10 +145,11 @@ export const NOMAD_FOOD_PER_PAIR = 2;
 
 /**
  * Food the court supplies for a camp, in points. One point stands for the
- * first two riders; every point granted at the table funds two more. It is
- * materialised from the camp's own size the first time it is read, so a camp
- * never arrives already overfed — growth beyond it needs an explicit grant,
- * and withdrawing it leaves the riders it no longer funds to wander off.
+ * first two riders; this is the DEFAULT ration, not one derived from the
+ * camp's size — a camp is never supplied just by arriving. Every further
+ * point is granted explicitly at the table (`supply`), and only such a
+ * grant can be taken back (`withdraw`), leaving the riders it no longer
+ * funds to wander off.
  */
 export const NOMAD_CAMP_FOOD_MIN = 1;
 

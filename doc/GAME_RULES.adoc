@@ -2210,13 +2210,21 @@ come from, how they play and how they are drawn — is
   refusal on knowledge and hire prices — four refusals double them — and an
   **angry** tribe tables no knowledge and no maps: only spears, raids
   (`NOMAD_RAID_ROUNDS` = 12, 15 % of the treasury every 3 rounds) and
-  bribes. Clan tolerances before they turn: Bedouin 3, Sámi 2, Mongol 1.
+  bribes. A raid takes nothing from a city **garrisoned by troops on its
+  tile** — the garrison drives them off first (`cityGarrisoned`); a raid
+  that lands opens a **blocking modal** at the plundered city and pans the
+  camera there. Clan tolerances before they turn: Bedouin 3, Sámi 2,
+  Mongol 1.
 * **What a camp costs you**: `NOMAD_CAMP_FOOD_COST` (1) of food **per pair of
   riders per turn** (`ceil(riders / NOMAD_FOOD_PER_PAIR)`, so the first two
   riders cost 1 and a three-rider horde costs 2) while they camp within the
   drain radius (3) of your city — the
   tents move to the gate when the envoy first speaks, and the bill stops
-  when they ride on. A **settlement** costs `NOMAD_SETTLEMENT_FOOD_COST` (2)
+  when they ride on. That bill is not a gift: the camp's ration starts at
+  `NOMAD_CAMP_FOOD_MIN` (1) and only the table's *Give them more food* door
+  raises it, so *Withdraw their supply* is tabled **only after the player
+  actually granted food** — otherwise the camp can only be asked to ride
+  on. A **settlement** costs `NOMAD_SETTLEMENT_FOOD_COST` (2)
   per turn for ever, raises `NOMAD_SETTLEMENT_DEFENDERS` (1) warrior for you
   and grants that city `NOMAD_TRADE_ROUTE_SLOT_BONUS` (+1) trade route (see
   *Trade routes*). Settlement guards stay around the city and intercept
@@ -2225,7 +2233,11 @@ come from, how they play and how they are drawn — is
   bazaar for **100** every **8** rounds (max 2 in flight, one rides in with
   the envoy), **6** trade routes (`NOMAD_TRADE_ROUTE_LIMIT`), the city market
   opens at **450+** (`NOMAD_CITY_OFFER_MIN_GOLD`) at 250 + 75 × pop, and a
-  broke tribe (< 80 gold) asks you for 60.
+  broke tribe (< 80 gold) asks you for 60. Every new route is gated on a
+  **real visit** (`hasNomadAtCity`): a nomad unit must stand at the city —
+  the bazaar that delivers there, or the camp that moves in beside a
+  barbarian conquest. Picking a target or moving a camp record on paper is
+  not a visit; no route, no payout.
 * Relationship memory: any deal → `friendly` and one return visit (+30
   rounds) with a radius-14 chart; refusals beyond the clan's tolerance or
   first blood → `angry`, which never earns a return. Friendly courts get the

@@ -330,12 +330,9 @@ export class EngineEventRouter {
         this.syncState();
         break;
       case 'NOMAD_RAID':
-        if (!this.isAIVsAI) {
-          notify('warning', t('nomad.raid', {
-            city: String((eventData as { city?: unknown })?.city ?? ''),
-            gold: Number((eventData as { gold?: unknown })?.gold ?? 0),
-          }));
-        }
+        // Plunder is too big for a toast: a BLOCKING card at the city that
+        // was hit, with the camera taken there first.
+        this.onNomadRaid(eventData);
         this.syncState();
         break;
       case 'NOMAD_RETURN_GIFT':
@@ -2697,6 +2694,37 @@ export class EngineEventRouter {
       'info',
       t('team.planChanged', { city: city?.name ?? `${col},${row}` }),
     );
+  }
+
+  /**
+   * Raiders got into the treasury: announce it as a BLOCKING greeting card
+   * (no doors to answer, just the one thing to read) and take the viewer to
+   * the city that was hit. The story-focus flag makes the pan happen even
+   * when the player's auto-camera is off — the map part of the news is the
+   * point, not a decoration behind a modal.
+   */
+  private onNomadRaid(eventData: Record<string, unknown>): void {
+    if (this.isAIVsAI) return;
+    const col = Number(eventData.col);
+    const row = Number(eventData.row);
+    if (Number.isFinite(col) && Number.isFinite(row)) {
+      this.actions.focusCameraOnTile?.(col, row, false, true);
+    }
+    const notice: AudienceNotice = {
+      civId: -1, // no rival civ stands behind a nomad raid
+      mode: 'greeting',
+      message: t('nomad.raid', {
+        city: String((eventData as { city?: unknown })?.city ?? ''),
+        gold: Number((eventData as { gold?: unknown })?.gold ?? 0),
+      }),
+      kind: 'nomad',
+      speaker: {
+        id: typeof eventData.clan === 'string' ? eventData.clan : undefined,
+        nameKey: 'nomad.chieftain',
+        icon: '🐎',
+      },
+    };
+    this.actions.openAudience?.(notice);
   }
 
   /**

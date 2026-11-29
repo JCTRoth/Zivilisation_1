@@ -243,9 +243,9 @@ export interface NomadCamp {
   stays?: boolean;
   /**
    * Food the court supplies for this camp, in points (1 point = the first two
-   * riders). Materialised from the camp's own size on first read, then only
-   * the table changes it: granting feeds two more mouths, withdrawing leaves
-   * the riders it no longer funds to wander off.
+   * riders). Absent means the standing ration: a camp is never supplied just
+   * by arriving. Only the table's `supply` door raises it, so only a grant
+   * the player actually made can be taken back by `withdraw`.
    */
   foodAllowance?: number;
 }
@@ -458,6 +458,24 @@ export class NomadManager {
       if (Math.max(Math.abs(unit.col - col), Math.abs(unit.row - row)) <= radius) count++;
     }
     return count;
+  }
+
+  /**
+   * THE VISIT RULE — one predicate behind EVERY trade route the tribe signs.
+   * A route is the consequence of nomads actually standing at the city,
+   * never of a target being picked on the map or a conquest happening
+   * elsewhere. Riders, musters and travelling bazaars all count: any living
+   * `NOMAD_CIV_ID` unit within the caller's contact radius is a real visit.
+   * The bazaar delivers from the next tile (1); a camp migrating to a
+   * barbarian conquest may pitch a little further out.
+   */
+  private hasNomadAtCity(city: City, radius: number): boolean {
+    return (this.gameEngine.units ?? []).some(
+      (unit) =>
+        unit.civilizationId === NOMAD_CIV_ID
+        && !unit.isDefeated
+        && Math.max(Math.abs(unit.col - city.col), Math.abs(unit.row - city.row)) <= radius,
+    );
   }
 
   /**
@@ -1137,6 +1155,18 @@ export class NomadManager {
 
   /** Arrival: the caravan is spent (Civ1 rule) and the route starts paying. */
   private deliverRoute(index: number, unitId: string, city: City): void {
+    const caravan = this.caravans[index];
+    const unit = this.unitById(unitId);
+    // A route is signed ONLY where the bazaar really arrived — a nomad unit
+    // standing beside this city. Picking the city as a target (or finding a
+    // city with that id) is not a visit: without one the wagon stays on the
+    // road, unconsumed, and no route is opened.
+    if (
+      !caravan
+      || caravan.targetCityId !== city.id
+      || !unit
+      || !this.hasNomadAtCity(city, 1)
+    ) return;
     this.caravans.splice(index, 1);
     this.gameEngine.units = (this.gameEngine.units ?? []).filter((u) => u.id !== unitId);
     this.routes.push({ partnerCityId: city.id, partnerCivId: city.civilizationId });
@@ -1606,6 +1636,10 @@ export class NomadManager {
       moved = true;
     }
     if (!moved) return; // nobody arrived: no news, and above all no route
+    // A camp record can outlive its riders: moving its `col/row` is bookkeeping,
+    // not a visit. The same predicate a delivering bazaar obeys decides here —
+    // a living nomad unit must really stand beside THIS city.
+    if (!this.hasNomadAtCity(city, NOMAD_MIGRATION_MAX_DISTANCE)) return;
     this.gameEngine.onStateChange?.('NOMAD_MIGRATED', { city: city.name ?? '' });
 
     // The friendship route — the consequence of ARRIVING, not of the
@@ -1779,24 +1813,21 @@ export class NomadManager {
 
   /**
    * How much food the court supplies for this camp, in points. The standing
-   * ration is materialised from the camp's own size the first time it is
-   * read — a camp never arrives already overfed — and after that only the
-   * table (`supply` / `withdraw`) moves it.
+   * ration is the DEFAULT: a camp never arrives with a supply the player
+   * never granted, however many riders it brought. Only the table's
+   * `supply` door raises it, and `withdraw` takes that grant back — so a
+   * withdrawal can never strand riders the player never fed by hand.
    */
   private foodAllowanceOf(camp: NomadCamp): number {
-    if (camp.foodAllowance === undefined) {
-      camp.foodAllowance = Math.max(
-        NOMAD_CAMP_FOOD_MIN,
-        Math.ceil(this.aliveRiders(camp).length / NOMAD_FOOD_PER_PAIR),
-      );
-    }
-    return camp.foodAllowance;
+    return camp.foodAllowance ?? NOMAD_CAMP_FOOD_MIN;
   }
 
   /**
    * The supply doors: a camp AT its funded size asks for more food (no
-   * grant without the ask), and anything above the standing ration can be
-   * taken back — which leaves the mouths it no longer funds out of the camp.
+   * grant without the ask), and only food the player ACTUALLY granted can
+   * be taken back — which leaves the mouths it no longer funds out of the
+   * camp. A horde that has not been given anything can only be asked to
+   * ride on (`pass`), not stripped of a ration nobody supplied.
    */
   private foodChoices(choices: AudienceChoice[], camp: NomadCamp): void {
     if (this.standing === 'angry') return;
@@ -1811,6 +1842,8 @@ export class NomadManager {
         variant: 'accept',
       });
     }
+    // The ration starts at the floor and rises ONLY through `supply`, so a
+    // value above it is proof of a real grant. No grant, no withdraw door.
     if (allowance > NOMAD_CAMP_FOOD_MIN) {
       choices.push({
         id: 'withdraw',
@@ -2067,10 +2100,13 @@ export class NomadManager {
         return { ok: true, result: 'supply', params: { food: camp.foodAllowance } };
       }
 
-      // Taking the supply back: the mouths it no longer funded leave the camp
-      // and wander off, and half the time the hand is remembered as closed.
+      // Taking back a GRANTED supply: the mouths it no longer funded leave
+      // the camp and wander off, and half the time the hand is remembered
+      // as closed. With nothing granted there is nothing to withdraw — the
+      // door is not tabled, and a stale answer strands nobody.
       case 'withdraw': {
         if (!camp) return { ok: false, result: 'notMeeting' };
+        if (this.foodAllowanceOf(camp) <= NOMAD_CAMP_FOOD_MIN) return { ok: false };
         const allowance = Math.max(NOMAD_CAMP_FOOD_MIN, this.foodAllowanceOf(camp) - 1);
         camp.foodAllowance = allowance;
         const funded = allowance * NOMAD_FOOD_PER_PAIR;
@@ -2244,9 +2280,28 @@ export class NomadManager {
     }
   }
 
-  private raidCity(city: { id: string; name?: string; population?: number }, humanId: number, round: number): void {
+  /**
+   * Troops in the city protect its stores. The same garrison the combat and
+   * happiness rules use: a living unit of the city's own civ standing on the
+   * city tile (a settler or a merchant is not a troop). Raiders cannot loot a
+   * treasury the garrison holds — they must fight it first.
+   */
+  private cityGarrisoned(city: City): boolean {
+    return (this.gameEngine.units ?? []).some(
+      (unit) =>
+        unit.civilizationId === city.civilizationId
+        && unit.col === city.col && unit.row === city.row
+        && !unit.isDefeated
+        && (unit.attack ?? 0) > 0,
+    );
+  }
+
+  private raidCity(city: City, humanId: number, round: number): void {
     const last = this.raidCooldowns.get(city.id) ?? -Infinity;
     if (round - last < NOMAD_RAID_COOLDOWN_ROUNDS) return;
+    // A garrison drives them off before they reach the stores: no theft, and
+    // no cooldown burnt — the city becomes fair game again when it leaves.
+    if (this.cityGarrisoned(city)) return;
     this.raidCooldowns.set(city.id, round);
     const human = this.gameEngine.civilizations?.[humanId];
     const treasury = human?.resources?.gold ?? 0;
@@ -2255,8 +2310,11 @@ export class NomadManager {
       Math.min(NOMAD_RAID_GOLD_MAX, Math.floor(treasury * NOMAD_RAID_GOLD_SHARE)),
     );
     if (human) human.resources.gold = Math.max(0, treasury - stolen);
+    // The where and the thief travel with the event: the UI opens a blocking
+    // card and takes the camera to THIS city, not just toasts the number.
     this.gameEngine.onStateChange?.('NOMAD_RAID', {
       city: city.name ?? '', gold: Math.min(stolen, treasury),
+      col: city.col, row: city.row, clan: this.clan?.id,
     });
   }
 
