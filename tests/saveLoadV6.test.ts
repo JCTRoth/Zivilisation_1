@@ -270,6 +270,31 @@ describe('save v6: ids, fog and diplomacy', () => {
   });
 });
 
+describe('fresh game reset', () => {
+  it('clears AI memories and id counters before generating a new game', async () => {
+    const { engine } = await makeEngine({ seed: 615, mapType: 'MANY_CITIES' });
+    engine.aiManager.navalMemoryFor(0).recordSweep(1, 1, 5);
+    (engine.autoProduction as unknown as {
+      settlerGovernor: { getMemory(): { recordSite(input: Record<string, unknown>): void; getSite(id: string): unknown } };
+    }).settlerGovernor.getMemory().recordSite({
+      siteId: '2,2', col: 2, row: 2, yieldScore: 50, threatScore: 0,
+      distanceFromCapital: 1, status: 'open',
+    });
+    const privateEngine = engine as unknown as { nextId(prefix: string): string };
+    expect(privateEngine.nextId('token')).toBe('token_1');
+
+    engine.isPaused = true;
+    await engine.initialize({ ...engine.gameSettings });
+
+    expect(engine.aiManager.navalMemoryFor(0).lastSweptTurn(1, 1)).toBeNull();
+    expect((engine.autoProduction as unknown as {
+      settlerGovernor: { getMemory(): { getSite(id: string): unknown } };
+    }).settlerGovernor.getMemory().getSite('2,2')).toBeNull();
+    expect(privateEngine.nextId('token')).toBe('token_1');
+    expect(engine.roundManager.getRoundNumber()).toBe(0);
+  });
+});
+
 describe('save v6: load epoch', () => {
   it('aborts an AI turn whose world was replaced by a load', async () => {
     let epoch = 0;

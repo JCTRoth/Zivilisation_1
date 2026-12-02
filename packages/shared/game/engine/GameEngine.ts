@@ -12,7 +12,7 @@ import { IMPROVEMENT_PROPERTIES, IMPROVEMENT_REQUIREMENTS, IMPROVEMENT_TYPES } f
 import { BUILDING_PROPERTIES, WONDER_PROPERTIES } from '../../data/BuildingConstants';
 import { TERRAIN_RESOURCES, TERRAIN_TYPES, WATER_TERRAIN_TYPES } from '../../data/TerrainConstants';
 import { FISHER_BOAT_STORAGE, fisherFoodPerFish, UNIT_TYPES } from '../../data/UnitConstants';
-import { NOMAD_TRADE_ROUTE_SLOT_BONUS } from '../../data/NomadConstants';
+import { NOMAD_CIV_ID, NOMAD_TRADE_ROUTE_SLOT_BONUS } from '../../data/NomadConstants';
 import {
   BARBARIAN_CIV_ID,
   VILLAGE_OUTCOME,
@@ -1481,7 +1481,6 @@ export default class GameEngine {
     this.idCounters.clear();
     this.unitIdCounters.clear();
     this.cityIdCounters.clear();
-    this.isPaused = false;
     
     // Set dev mode from settings
     this.devMode = settings.devMode || false;
@@ -4941,6 +4940,23 @@ const occupiedLandmasses = new Set(
   }
 
   /**
+   * A travelling bazaar delivers to a city. The nomads bank the route income
+   * in their own chest, but the destination also books the road — a trade
+   * route is between two markets, and the player should see the yield (and
+   * the nomad partner) in their own city screen, not just a toast.
+   */
+  registerNomadRoute(city: City, trade: number, distance: number, round: number): void {
+    this.addTradeRoute(city, {
+      cityId: `nomads-${NOMAD_CIV_ID}`,
+      cityName: 'The Nomads',
+      civilizationId: NOMAD_CIV_ID,
+      trade,
+      distance,
+      round,
+    });
+  }
+
+  /**
    * Add a trade route to a city, capping at MAX_TRADE_ROUTES.
    *
    * When the city is full, the **oldest** route is replaced — Civ1's rule, and
@@ -6642,6 +6658,14 @@ const occupiedLandmasses = new Set(
       return false;
     }
 
+    // A rider who is struck remembers WHO did it and WHERE it stood. The
+    // tribe's answer is then a GROUP defending its own camp — and a soldier
+    // firing from inside its own city makes that city the target — instead
+    // of the old anonymous "somebody hit us, raid the nearest town" reflex.
+    if (defender.civilizationId === NOMAD_CIV_ID && attacker.civilizationId >= 0) {
+      this.nomadManager?.onCampUnitAttacked(defender, attacker);
+    }
+
     // Attacking means the unit acts: a sleeping unit wakes (Civ1) and a
     // fortified unit loses its entrenchment, so neither flag can outlive the
     // action and silently skip the unit again next turn.
@@ -7061,6 +7085,11 @@ const occupiedLandmasses = new Set(
       this.economicManager?.fitCityToPopulation(city);
       city.civilizationId = attacker.civilizationId;
       city.buildings = city.buildings ?? [];
+      // A city taken by the tribe is a nomad asset like a bought one: it must
+      // join their tribute ledger, or it sits there as a frozen, unpaid prize.
+      if (attacker.civilizationId === NOMAD_CIV_ID) {
+        this.nomadManager.onNomadsTookCity(city);
+      }
       this.markCityLost(oldCiv, attacker.civilizationId);
 
       // A barbarian-captured city is auto-managed and produces military units

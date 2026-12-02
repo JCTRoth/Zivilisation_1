@@ -332,6 +332,16 @@ export const NOMAD_RAID_GOLD_MAX = 30;
 /** Rounds between two raids on the same city. */
 export const NOMAD_RAID_COOLDOWN_ROUNDS = 3;
 
+// ── War & defence ────────────────────────────────────────────────────────
+/** An angry camp re-scores its war objective this often (and at once on attack). */
+export const NOMAD_WAR_RETARGET_ROUNDS = 3;
+/** A group storms a city only when its attack share of the duel clears this. */
+export const NOMAD_WAR_CITY_ODDS = 0.5;
+/** A group that cannot win withdraws from the threat for this many rounds. */
+export const NOMAD_RETREAT_ROUNDS = 2;
+/** How long a camp remembers who struck it and which city the attacker came from. */
+export const NOMAD_REVENGE_MEMORY_ROUNDS = 3;
+
 /** A settlement sits directly beside its host city and drains its food. */
 export const NOMAD_SETTLEMENT_MAX_DISTANCE = 1;
 export const NOMAD_SETTLEMENT_FOOD_COST = 2;

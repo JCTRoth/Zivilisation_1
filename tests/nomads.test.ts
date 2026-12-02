@@ -601,6 +601,7 @@ describe('Nomads — the race and the departure', () => {
     reopenParley(nm, NOMAD_TRIGGER_ROUND + 5);
 
     const before = camp.unitIds.length;
+    const deserterId = camp.unitIds[before - 1];
     const refusalsBefore = nm.refusals;
     const spy = vi.spyOn(Math, 'random').mockReturnValue(0.999); // not the bad day
     try {
@@ -611,6 +612,7 @@ describe('Nomads — the race and the departure', () => {
 
     expect(camp.foodAllowance, 'down to the standing ration').toBe(1);
     expect(camp.unitIds.length, 'the unfunded rider left the camp').toBe(before - 1);
+    expect(h.engine.units.some((u) => u.id === deserterId), 'and left the map — no ghost rider').toBe(false);
     expect(nm.refusals, 'a good day costs no relationship').toBe(refusalsBefore);
     expect(nm.isAngry).toBe(false);
   });
@@ -791,11 +793,25 @@ describe('Nomads — moods, return visits and settlements', () => {
     const positionsAfter = nomadUnits(engine).map((u) => `${u.col},${u.row}`).sort();
     expect(positionsAfter).not.toEqual(positionsBefore);
 
-    // …and raid what they reach before their patience (and their camp) ends.
+    // …and fight what they reach before their patience (and their camp) ends:
+    // bring the pack to the court first (the war party moves at the pack's
+    // pace, so a long walk can outlast the twelve-round window), then let the
+    // objective resolve — a weak city is stormed, an ungarrisoned one is
+    // plundered, and a city too strong to storm sends them after units.
+    const court = engine.cities.find((c) => c.civilizationId === 0)!;
+    for (const rider of nomadUnits(engine)) {
+      rider.col = court.col + 1;
+      rider.row = court.row;
+    }
     for (let r = 15; r <= 22; r++) nm.processRound(r);
-    const raided = eventsOf(events, 'NOMAD_RAID').length > 0
+    const fought = eventsOf(events, 'NOMAD_RAID').length > 0
+      || eventsOf(events, 'CITY_ATTACKED').length > 0
+      || eventsOf(events, 'CITY_CAPTURED').length > 0
+      || eventsOf(events, 'CITY_DESTROYED').length > 0
+      || eventsOf(events, 'COMBAT_HIT').some((e) => e.data?.attacker?.civilizationId === NOMAD_CIV_ID)
+      || eventsOf(events, 'COMBAT_VICTORY').some((e) => e.data?.attacker?.civilizationId === NOMAD_CIV_ID)
       || engine.civilizations[0].resources.gold < 100;
-    expect(raided, 'the raid reached the stores').toBe(true);
+    expect(fought, 'the war reached the player: plunder, assault or a fight').toBe(true);
     // After the raid window the camp is gone for good — no return visit.
     expect(nm.visits).toBe(1);
   });

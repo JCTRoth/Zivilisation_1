@@ -148,9 +148,36 @@ locked until you are standing with them.
 |---|---|---|
 | `neutral` | the default; a tolerated refusal | nothing |
 | `friendly` | any deal, or a gift from the plea | **one return visit** +30 rounds — same clan, and their promised chart of the world (radius 14) arrives **at the meeting** |
-| `angry` | first blood (a camp unit hurt or missing), or refusals past the clan's tolerance | 12 rounds of raids — attack what they reach, steal 15% of the treasury (5–30) every 3 rounds — plus **bribes**; never a return. A **garrison on the city tile** holds the stores (`cityGarrisoned`): no theft, no cooldown spent. A raid that lands is a **blocking audience at that city**, camera panned there (`NOMAD_RAID` carries `col`/`row`) |
+| `angry` | first blood (a camp unit hurt or missing), or refusals past the clan's tolerance | 12 rounds of **pack warfare**, plus **bribes**; never a return. Each camp remembers who struck a rider (`onCampUnitAttacked`) — the attacker's unit, or the city it fired from — and the group converges on it. Otherwise it re-scores every 3 rounds: storm the **weakest reachable town** the pack can beat (`NOMAD_WAR_CITY_ODDS` 0.5 against walls + garrison + pop), else hunt the easiest lone soldier; a group that cannot win **withdraws** 2 rounds. A captured city joins `ownedCityIds`. Plunder is only the fallback for a garrison-free city too strong to storm — a **garrison on the city tile** holds the stores (`cityGarrisoned`), and a raid that lands is a **blocking audience at that city** with camera pan (`NOMAD_RAID` carries `col`/`row`) |
 
 Faction tolerances: Bedouin 3, Sámi 2, Mongol 1.
+
+## War — how an angry camp fights
+
+`warRound` replaces the old nearest-city raid. Every camp acts as ONE pack
+(fresh movement each round, leader + `NOMAD_GROUP_RADIUS` ring, slowest pace):
+
+1. **Revenge first.** `onCampUnitAttacked` (called from `GameEngine.combatUnit`)
+   records the attacker and, when it stood on its own city tile, that city.
+   The grudge lives `NOMAD_REVENGE_MEMORY_ROUNDS` (3) rounds on the camp.
+2. **Objective.** `warTargetFor` caches for `NOMAD_WAR_RETARGET_ROUNDS` (3):
+   the weakest reachable player city that `canStormCity` accepts, scored by
+   `cityAssaultDefense` (walls + every garrison unit + population) against the
+   pack's summed `CombatSystem.attackerStrength`. If none qualifies, the
+   easiest reachable player unit (highest `estimateEngagementWinChance`) is
+   the target.
+3. **Engagement.** `engageTarget` rides the pack to the objective, then storms
+   the city with `moveUnit` (strongest rider first) or focus-fires the unit
+   with every rider `decideAiAttack` approves (other riders count as `support`).
+   An ungarrisoned city too strong to storm is plundered; a garrisoned one is
+   left alone.
+4. **Defence.** If the pack cannot win, `withdrawFrom` steps it away from the
+   threat and marks `retreatUntilRound` for `NOMAD_RETREAT_ROUNDS` (2) — the
+   group never throws itself at a tank just because it is angry.
+
+A city taken by storm calls `onNomadsTookCity`: it joins `ownedCityIds` and
+pays tribute like a bought city. `NOMAD_CAMP_*` state survives save/load
+through the camp fields in `exportState`/`restoreState`.
 
 ## Their own books — the economy
 

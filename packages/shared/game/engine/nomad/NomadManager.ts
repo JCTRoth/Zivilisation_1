@@ -9,8 +9,10 @@
  *     after the linger window and ONE return visit follows 30 rounds later,
  *     bringing a bigger chart of the unknown world as their gift.
  *   * **Refused** → refusals accumulate per clan tolerance; beyond it, or if
- *     you **attack the camp**, they turn `angry`: the horde wakes and raids
- *     you (troops bleed in fights, stores stolen at the gates) for 12 rounds,
+ *     you **attack the camp**, they turn `angry`: each camp remembers who
+ *     struck it (and the city it fired from) and fights as a pack for 12
+ *     rounds — storming the weakest town it can beat, hunting lone soldiers
+ *     when every town is too strong, withdrawing from odds it cannot win —
  *     then walks away for good.
  *   * **Settled** (random door, per clan chance) → a settlement beside your
  *     city: your fields feed it (−2 food/turn in the city balance) and their
@@ -56,8 +58,9 @@ import {
 } from '../../../data/UnitConstants';
 import { TECHNOLOGIES_DATA } from '../../../data/TechnologyData';
 import { bribeUnitCost } from '../DiplomacyManager';
-import { stripPalaceBuildings } from '../BuildingEffects';
-import { decideAiAttack } from '../AI/AttackOdds';
+import { cityBuildingEffects, stripPalaceBuildings } from '../BuildingEffects';
+import { CombatSystem } from '../CombatSystem';
+import { decideAiAttack, estimateEngagementWinChance } from '../AI/AttackOdds';
 import { NomadAI, type NomadPlan, type NomadSituation, type NomadStance } from './NomadAI';
 import {
   NOMAD_AI_HIRE_BASE_CHANCE,
@@ -107,6 +110,10 @@ import {
   NOMAD_RAID_GOLD_MIN,
   NOMAD_RAID_GOLD_SHARE,
   NOMAD_RAID_ROUNDS,
+  NOMAD_RETREAT_ROUNDS,
+  NOMAD_REVENGE_MEMORY_ROUNDS,
+  NOMAD_WAR_CITY_ODDS,
+  NOMAD_WAR_RETARGET_ROUNDS,
   NOMAD_REOFFER_COOLDOWN_ROUNDS,
   NOMAD_REFUSAL_PRICE_PENALTY,
   NOMAD_RETURN_DELAY_ROUNDS,
@@ -250,7 +257,28 @@ export interface NomadCamp {
    * the player actually made can be taken back by `withdraw`.
    */
   foodAllowance?: number;
+  // ── War memory (who struck these riders, and where from) ──────────────
+  /** The civ whose unit last drew blood on this group. */
+  lastAttackerCivId?: number;
+  /** The unit that did it — it may be dead by the time the tribe answers. */
+  lastAttackerUnitId?: string;
+  /** The round of that attack (the grudge expires after the memory window). */
+  lastAttackedRound?: number;
+  /** City the attacker stood on when it struck — its own city, not just any. */
+  revengeCityId?: string;
+  /** The war objective chosen at `warTargetRound`, re-scored on its cadence. */
+  warTargetCityId?: string;
+  warTargetUnitId?: string;
+  warTargetRound?: number;
+  /** While this is in the future the group withdraws instead of re-engaging. */
+  retreatUntilRound?: number;
+  /** The threat it is withdrawing from. */
+  retreatCol?: number;
+  retreatRow?: number;
 }
+
+/** What an angry camp has decided to fight: a city to storm or a lone unit. */
+type NomadWarTarget = { kind: 'city'; city: City } | { kind: 'unit'; unit: Unit };
 
 /** A camp-built bazaar walking to a partner city (consumed on delivery). */
 export interface NomadCaravan {
@@ -847,6 +875,19 @@ export class NomadManager {
             : null,
           stays: camp.stays === true,
           foodAllowance: typeof camp.foodAllowance === 'number' ? camp.foodAllowance : undefined,
+          lastAttackerCivId: typeof camp.lastAttackerCivId === 'number' ? camp.lastAttackerCivId : undefined,
+          lastAttackerUnitId: typeof camp.lastAttackerUnitId === 'string' ? camp.lastAttackerUnitId : undefined,
+          lastAttackedRound: typeof camp.lastAttackedRound === 'number' ? camp.lastAttackedRound : undefined,
+          revengeCityId: typeof camp.revengeCityId === 'string' && cityIds.has(camp.revengeCityId)
+            ? camp.revengeCityId : undefined,
+          warTargetCityId: typeof camp.warTargetCityId === 'string' && cityIds.has(camp.warTargetCityId)
+            ? camp.warTargetCityId : undefined,
+          warTargetUnitId: typeof camp.warTargetUnitId === 'string' && liveUnitIds.has(camp.warTargetUnitId)
+            ? camp.warTargetUnitId : undefined,
+          warTargetRound: typeof camp.warTargetRound === 'number' ? camp.warTargetRound : undefined,
+          retreatUntilRound: typeof camp.retreatUntilRound === 'number' ? camp.retreatUntilRound : undefined,
+          retreatCol: typeof camp.retreatCol === 'number' ? camp.retreatCol : undefined,
+          retreatRow: typeof camp.retreatRow === 'number' ? camp.retreatRow : undefined,
         });
       }
     }
@@ -924,6 +965,14 @@ export class NomadManager {
     // and other multi-human setups remain unsupported.
     if (humanId === null && !allAi) return;
 
+    // Anger from an attack: an injured or missing camp unit means somebody
+    // drew first blood (only combat does either). This runs BEFORE the
+    // economy: the provocation must not let the tribe still table a city
+    // offer or take a plea's gold on its way out of the relationship.
+    if (this.campAlive() && this.standing !== 'angry' && this.wasAttacked()) {
+      this.goAngry();
+    }
+
     // The tribe's economy (their own AI-player turn): runs whenever the
     // tribe is in the game — routes and bought cities outlive the camp,
     // and even a hired/settled tribe keeps collecting what it is owed (only
@@ -936,12 +985,6 @@ export class NomadManager {
     // (see retireCampForHire), so the sold horde's bones can never be
     // raided, angered or departed with. A friendly tribe's RETURN visit —
     // scheduled by departure or by the sale — runs from the block below.
-
-    // Anger from an attack: an injured or missing camp unit means somebody
-    // drew first blood (only combat does either).
-    if (this.campAlive() && this.standing !== 'angry' && this.wasAttacked()) {
-      this.goAngry();
-    }
 
     // The first visit — the story opens at a court. In single-human games
     // that's the human; in all-AI spectator games, pick any alive AI court.
@@ -967,7 +1010,7 @@ export class NomadManager {
     // Angry camps prey on the player, then leave for good.
     if (this.standing === 'angry') {
       if (!this.campAlive()) return; // wiped out — nothing left to raid with
-      if (humanId !== null) this.raidRound(humanId, round);
+      if (humanId !== null) this.warRound(humanId, round);
       if (round >= this.angrySince + NOMAD_RAID_ROUNDS) {
         for (const camp of [...this.camps]) this.departCamp(camp, round);
       }
@@ -1488,6 +1531,18 @@ export class NomadManager {
     this.caravans.splice(index, 1);
     this.gameEngine.units = (this.gameEngine.units ?? []).filter((u) => u.id !== unitId);
     this.routes.push({ partnerCityId: city.id, partnerCivId: city.civilizationId });
+    // The road is shared: the partner books the same trade yield that a
+    // caravan from another civ would bring, so the city screen shows it.
+    const base = this.firstCamp;
+    const distance = base
+      ? Math.max(1, Math.max(Math.abs(base.col - city.col), Math.abs(base.row - city.row)))
+      : 1;
+    this.gameEngine.registerNomadRoute?.(
+      city,
+      Math.max(1, Math.floor((city.population ?? 1) / 2)),
+      distance,
+      this.lastRound,
+    );
     this.gameEngine.onStateChange?.('NOMAD_ROUTE', {
       city: city.name ?? '',
       routes: this.routes.length,
@@ -2433,6 +2488,12 @@ export class NomadManager {
         if (deserters.length > 0) {
           const gone = new Set(deserters.map((u) => u.id));
           camp.unitIds = camp.unitIds.filter((id) => !gone.has(id));
+          // They left the tribe, not just the ledger. Without this the riders
+          // would stand on the old camp tile forever, owned by nobody's camp,
+          // road or caravan — a ghost horde the machinery can never move.
+          this.gameEngine.units = (this.gameEngine.units ?? []).filter((u) => !gone.has(u.id));
+          this.musteredIds.splice(0, this.musteredIds.length,
+            ...this.musteredIds.filter((id) => !gone.has(id)));
         }
         if ((this.gameEngine.rng ?? Math.random)() < NOMAD_WITHDRAW_ANGER_CHANCE) {
           this.refusals += 1;
@@ -2547,54 +2608,297 @@ export class NomadManager {
   }
 
   /**
-   * One round of trouble: attack anything standing next to the horde,
-   * otherwise march on the nearest city — and once at the gates, raid the
-   * stores (with a cooldown, so an untouched camp drains slowly).
+   * Remember a strike on one of THIS camp's riders. The attacker and the city
+   * it fired from are recorded on the camp, so the answer is a group defending
+   * its own tents — and a soldier who shot from inside its own city makes
+   * THAT city the target — instead of an anonymous raid on whatever is nearest.
    */
-  private raidRound(humanId: number, round: number): void {
-    const cities = (this.gameEngine.cities ?? []).filter((c) => c.civilizationId === humanId);
-    for (const id of this.allCampUnitIds()) {
-      const unit = this.unitById(id);
-      if (!unit) continue;
-      if ((unit.movesRemaining ?? 0) <= 0) {
-        unit.movesRemaining = unit.maxMoves ?? 1; // a raider fights every round
-      }
+  onCampUnitAttacked(defender: Unit, attacker: Unit): void {
+    const camp = this.camps.find((c) => c.unitIds.includes(defender.id));
+    if (!camp) return; // bazaars and road legs have no camp to answer for them
+    camp.lastAttackerCivId = attacker.civilizationId;
+    camp.lastAttackerUnitId = attacker.id;
+    camp.lastAttackedRound = this.lastRound;
+    const city = this.gameEngine.getCityAt?.(attacker.col, attacker.row);
+    camp.revengeCityId = city && city.civilizationId === attacker.civilizationId
+      ? city.id : undefined;
+    // A fresh grievance outranks the old war objective.
+    delete camp.warTargetCityId;
+    delete camp.warTargetUnitId;
+    delete camp.warTargetRound;
+    delete camp.retreatUntilRound;
+  }
 
-      const grid = this.gameEngine.squareGrid;
-      const neighbors = grid?.getNeighbors?.(unit.col, unit.row) ?? [];
+  /** A city taken by storm joins the tribe's tribute ledger like a bought one. */
+  onNomadsTookCity(city: City): void {
+    if (!this.ownedCityIds.includes(city.id)) this.ownedCityIds.push(city.id);
+    city.currentProduction = null;
+    if (Array.isArray(city.buildQueue)) city.buildQueue.length = 0;
+    city.productionStored = 0;
+    city.productionProgress = 0;
+  }
 
-      // Next to an enemy AND able to reach it? Fight it. `canUnitMoveTo` is
-      // the authority (rivers, water, range) — a passable-looking tile can
-      // still be uncrossable, and a blocked attack must not stall the raid.
-      const attackTarget = neighbors.find((n) => {
-        const target = this.gameEngine.getUnitAt?.(n.col, n.row);
-        if (!target || target.civilizationId !== humanId || target.isDefeated) return false;
-        return this.gameEngine.canUnitMoveTo?.(unit.id, n.col, n.row) ?? false;
+  private static chebyshev(a: { col: number; row: number }, b: { col: number; row: number }): number {
+    return Math.max(Math.abs(a.col - b.col), Math.abs(a.row - b.row));
+  }
+
+  private reachableFrom(target: { col: number; row: number }, origin: { col: number; row: number }): boolean {
+    const land = this.gameEngine.getLandmassId?.(origin.col, origin.row) ?? -1;
+    return land < 0 || (this.gameEngine.getLandmassId?.(target.col, target.row) ?? -1) === land;
+  }
+
+  /** What the whole camp can put into one fight, at current health. */
+  private groupAttackStrength(camp: NomadCamp): number {
+    return this.aliveRiders(camp).reduce(
+      (sum, unit) => sum + CombatSystem.attackerStrength(unit), 0,
+    );
+  }
+
+  /**
+   * What a city assault really faces: the population/walls roll of
+   * `resolveCityRound` PLUS every garrison unit that must die first. Using
+   * only the population made walled, garrisoned towns look free to storm.
+   */
+  private cityAssaultDefense(city: City): number {
+    let defense = Math.max(1, city.population ?? 1);
+    const walls = cityBuildingEffects({ buildings: city.buildings ?? [] }).defenseMultiplier;
+    if (walls > 1) defense *= walls;
+    const tile = this.gameEngine.getTileAt?.(city.col, city.row);
+    for (const unit of this.gameEngine.units ?? []) {
+      if (unit.isDefeated || unit.civilizationId !== city.civilizationId) continue;
+      if (unit.col !== city.col || unit.row !== city.row) continue;
+      defense += CombatSystem.defenderStrength(unit, {
+        defenderTile: tile ?? undefined,
+        defenderTerrainKey: tile
+          ? String(tile.type ?? tile.terrain ?? '').trim().toLowerCase() : undefined,
+        defenderInCity: true,
       });
-      if (attackTarget) {
-        this.gameEngine.moveUnit(unit.id, attackTarget.col, attackTarget.row);
-        continue;
-      }
+    }
+    return defense;
+  }
 
-      // Otherwise march on the nearest city and raid what it stores.
-      const city = cities
-        .map((c) => ({ c, d: Math.max(Math.abs(c.col - unit.col), Math.abs(c.row - unit.row)) }))
-        .sort((a, b) => a.d - b.d)[0];
-      if (!city) continue;
-      if (city.d <= 1) {
-        this.raidCity(city.c, humanId, round);
+  private canStormCity(camp: NomadCamp, city: City): boolean {
+    const attack = this.groupAttackStrength(camp);
+    return attack > 0
+      && CombatSystem.winChance(attack, this.cityAssaultDefense(city)) >= NOMAD_WAR_CITY_ODDS;
+  }
+
+  /** The camp's grudge, while it is young and its evidence still exists. */
+  private rememberedAttack(camp: NomadCamp, round: number): NomadWarTarget | null {
+    const when = camp.lastAttackedRound;
+    if (when === undefined || round - when > NOMAD_REVENGE_MEMORY_ROUNDS) {
+      delete camp.lastAttackedRound;
+      delete camp.lastAttackerCivId;
+      delete camp.lastAttackerUnitId;
+      delete camp.revengeCityId;
+      return null;
+    }
+    if (camp.revengeCityId) {
+      const city = (this.gameEngine.cities ?? []).find((c) => c.id === camp.revengeCityId);
+      if (city && city.civilizationId === camp.lastAttackerCivId
+        && city.civilizationId !== NOMAD_CIV_ID) {
+        return { kind: 'city', city };
+      }
+      delete camp.revengeCityId; // city changed hands or was razed
+    }
+    if (camp.lastAttackerUnitId) {
+      const unit = this.unitById(camp.lastAttackerUnitId);
+      if (unit && unit.civilizationId === camp.lastAttackerCivId) return { kind: 'unit', unit };
+      delete camp.lastAttackerUnitId; // the attacker died before the answer
+    }
+    return null;
+  }
+
+  /** Keep a cached objective until the retarget cadence, or until it dies. */
+  private cachedWarTarget(camp: NomadCamp, round: number): NomadWarTarget | null {
+    const fresh = camp.warTargetRound !== undefined
+      && round - camp.warTargetRound < NOMAD_WAR_RETARGET_ROUNDS;
+    if (fresh) {
+      if (camp.warTargetCityId) {
+        const city = (this.gameEngine.cities ?? []).find((c) => c.id === camp.warTargetCityId);
+        if (city && city.civilizationId !== NOMAD_CIV_ID) return { kind: 'city', city };
+      }
+      if (camp.warTargetUnitId) {
+        const unit = this.unitById(camp.warTargetUnitId);
+        if (unit) return { kind: 'unit', unit };
+      }
+    }
+    delete camp.warTargetCityId;
+    delete camp.warTargetUnitId;
+    delete camp.warTargetRound;
+    return null;
+  }
+
+  /**
+   * War objective: the WEAKEST reachable town the group can actually storm.
+   * If every town is too strong, fall back to the easiest reachable soldier —
+   * an angry horde still fights, just not into a suicide siege.
+   */
+  private warTargetFor(camp: NomadCamp, humanId: number, round: number): NomadWarTarget | null {
+    const cached = this.cachedWarTarget(camp, round);
+    if (cached) return cached;
+    const riders = this.aliveRiders(camp);
+    const origin = riders[0] ?? camp;
+    const strength = this.groupAttackStrength(camp);
+
+    const cities = (this.gameEngine.cities ?? [])
+      .filter((c) => c.civilizationId === humanId && this.reachableFrom(c, origin))
+      .map((c) => ({ c, defense: this.cityAssaultDefense(c), d: NomadManager.chebyshev(origin, c) }))
+      .filter((r) => strength > 0
+        && CombatSystem.winChance(strength, r.defense) >= NOMAD_WAR_CITY_ODDS)
+      .sort((a, b) => a.defense - b.defense || a.d - b.d);
+    if (cities.length > 0) {
+      const city = cities[0].c;
+      camp.warTargetCityId = city.id;
+      camp.warTargetUnitId = undefined;
+      camp.warTargetRound = round;
+      return { kind: 'city', city };
+    }
+
+    const strongest = [...riders].sort(
+      (a, b) => CombatSystem.attackerStrength(b) - CombatSystem.attackerStrength(a),
+    )[0];
+    if (strongest) {
+      const units = (this.gameEngine.units ?? [])
+        .filter((u) => u.civilizationId === humanId && !u.isDefeated && this.reachableFrom(u, origin))
+        .map((u) => {
+          const tile = this.gameEngine.getTileAt?.(u.col, u.row);
+          const chance = estimateEngagementWinChance(strongest, u, {
+            defenderTile: tile ?? undefined,
+            defenderTerrainKey: tile
+              ? String(tile.type ?? tile.terrain ?? '').trim().toLowerCase() : undefined,
+            defenderInCity: Boolean(this.gameEngine.getCityAt?.(u.col, u.row))
+              || tile?.nomadTent === true || tile?.nomadSettlement === true,
+          });
+          return { u, chance, d: NomadManager.chebyshev(origin, u) };
+        })
+        .sort((a, b) => b.chance - a.chance || a.d - b.d);
+      if (units.length > 0) {
+        const unit = units[0].u;
+        camp.warTargetUnitId = unit.id;
+        camp.warTargetCityId = undefined;
+        camp.warTargetRound = round;
+        return { kind: 'unit', unit };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Each angry camp fights its OWN objective as a pack: approach together,
+   * then storm or focus-fire with every rider that can reach it.
+   */
+  private warRound(humanId: number, round: number): void {
+    for (const camp of [...this.camps]) {
+      if (this.aliveRiders(camp).length === 0) continue;
+      // The tribe has no seat in the turn order: a war party is fresh every
+      // round, including for the Civ1 "one move into rough ground" rule.
+      for (const rider of this.aliveRiders(camp)) {
+        rider.isFortified = false;
+        rider.hasMovedThisTurn = false;
+        rider.movesRemaining = rider.maxMoves ?? rider.movesRemaining;
+      }
+      const revenge = this.rememberedAttack(camp, round);
+      if (revenge && this.engageTarget(camp, revenge, humanId, round)) continue;
+      if ((camp.retreatUntilRound ?? -1) > round) {
+        if (typeof camp.retreatCol === 'number' && typeof camp.retreatRow === 'number') {
+          this.withdrawFrom(camp, { col: camp.retreatCol, row: camp.retreatRow }, round);
+        }
         continue;
       }
-      // The greedy step asks the SAME gate the movement pipeline uses: a
-      // tile that is passable but not enterable (a wide river the unit
-      // cannot ford) would otherwise be picked every round and the horde
-      // would mill against it forever.
-      const step = neighbors
-        .filter((n) => !this.gameEngine.getUnitAt?.(n.col, n.row))
-        .filter((n) => this.gameEngine.canUnitMoveTo?.(unit.id, n.col, n.row) ?? false)
-        .map((n) => ({ n, d: Math.max(Math.abs(n.col - city.c.col), Math.abs(n.row - city.c.row)) }))
-        .sort((a, b) => a.d - b.d || a.n.col - b.n.col || a.n.row - b.n.row)[0];
-      if (step) this.gameEngine.moveUnit(unit.id, step.n.col, step.n.row);
+      const target = this.warTargetFor(camp, humanId, round);
+      if (target && this.engageTarget(camp, target, humanId, round)) continue;
+      this.roamCamp(camp, humanId);
+    }
+  }
+
+  /** Move the pack to the objective; commit the fight only once within reach. */
+  private engageTarget(camp: NomadCamp, target: NomadWarTarget, humanId: number, round: number): boolean {
+    if (target.kind === 'city') {
+      const city = (this.gameEngine.cities ?? []).find((c) => c.id === target.city.id);
+      if (!city || city.civilizationId === NOMAD_CIV_ID) return false;
+      this.rideAsGroup(camp.unitIds, city, 0);
+      const adjacent = this.aliveRiders(camp)
+        .filter((u) => NomadManager.chebyshev(u, city) <= 1);
+      if (adjacent.length === 0) return true; // still riding; no decision yet
+      if (this.canStormCity(camp, city)) {
+        this.stormCity(camp, city);
+      } else if (!this.cityGarrisoned(city)) {
+        this.raidCity(city, humanId, round); // ungarrisoned stores are still worth taking
+      } else {
+        this.withdrawFrom(camp, city, round); // garrisoned AND too strong: don't throw riders away
+      }
+      return true;
+    }
+
+    const unit = this.unitById(target.unit.id);
+    if (!unit) return false;
+    this.rideAsGroup(camp.unitIds, unit, 0);
+    const riders = this.aliveRiders(camp);
+    const adjacent = riders.filter((r) => NomadManager.chebyshev(r, unit) <= 1);
+    if (adjacent.length === 0) return true; // still approaching
+    const tile = this.gameEngine.getTileAt?.(unit.col, unit.row);
+    const context = {
+      defenderTile: tile ?? undefined,
+      defenderTerrainKey: tile
+        ? String(tile.type ?? tile.terrain ?? '').trim().toLowerCase() : undefined,
+      defenderInCity: Boolean(this.gameEngine.getCityAt?.(unit.col, unit.row))
+        || tile?.nomadTent === true || tile?.nomadSettlement === true,
+      support: Math.max(0, riders.length - 1),
+    };
+    let struck = false;
+    for (const rider of adjacent) {
+      const victim = this.unitById(unit.id);
+      if (!victim) break;
+      rider.hasMovedThisTurn = false;
+      rider.movesRemaining = rider.maxMoves ?? rider.movesRemaining;
+      if (!decideAiAttack(rider, victim, context).allow) continue;
+      this.gameEngine.moveUnit(rider.id, victim.col, victim.row);
+      struck = true;
+    }
+    if (!struck) this.withdrawFrom(camp, unit, round);
+    return true;
+  }
+
+  /** Strongest rider first: each one that can reach the tile spends its attack. */
+  private stormCity(camp: NomadCamp, city: City): void {
+    const riders = this.aliveRiders(camp)
+      .filter((u) => NomadManager.chebyshev(u, city) <= 1)
+      .sort((a, b) => CombatSystem.attackerStrength(b) - CombatSystem.attackerStrength(a));
+    for (const rider of riders) {
+      const live = (this.gameEngine.cities ?? []).find((c) => c.id === city.id);
+      if (!live || live.civilizationId === NOMAD_CIV_ID) break; // already taken
+      rider.hasMovedThisTurn = false;
+      rider.movesRemaining = rider.maxMoves ?? rider.movesRemaining;
+      this.gameEngine.moveUnit(rider.id, live.col, live.row);
+    }
+  }
+
+  /**
+   * Defensive behaviour: when the group cannot win it does not throw riders
+   * away — it steps AWAY from the stronger threat, keeps the pack together as
+   * far as the terrain allows, and picks another objective afterwards.
+   */
+  private withdrawFrom(camp: NomadCamp, threat: { col: number; row: number }, round: number): void {
+    camp.retreatUntilRound = round + NOMAD_RETREAT_ROUNDS;
+    camp.retreatCol = threat.col;
+    camp.retreatRow = threat.row;
+    delete camp.warTargetCityId;
+    delete camp.warTargetUnitId;
+    delete camp.warTargetRound;
+    const grid = this.gameEngine.squareGrid;
+    for (const rider of this.aliveRiders(camp)) {
+      rider.isFortified = false;
+      rider.hasMovedThisTurn = false;
+      rider.movesRemaining = rider.maxMoves ?? rider.movesRemaining;
+      const here = NomadManager.chebyshev(rider, threat);
+      const step = (grid?.getNeighbors?.(rider.col, rider.row) ?? [])
+        .filter((n) => !this.gameEngine.getUnitAt?.(n.col, n.row)
+          && !this.gameEngine.getCityAt?.(n.col, n.row))
+        .filter((n) => this.gameEngine.canUnitMoveTo?.(rider.id, n.col, n.row) ?? false)
+        .map((n) => ({ n, d: NomadManager.chebyshev(n, threat) }))
+        .sort((a, b) => b.d - a.d || a.n.col - b.n.col || a.n.row - b.n.row)[0];
+      if (step && step.d > here) this.gameEngine.moveUnit(rider.id, step.n.col, step.n.row);
     }
   }
 

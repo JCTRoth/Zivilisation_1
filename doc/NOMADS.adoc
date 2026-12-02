@@ -366,7 +366,10 @@ moment that city changes hands: conquer a nomad trade partner and you cut
 their income. **A route opens only where a nomad unit really visits the
 city** (`hasNomadAtCity`): the bazaar that physically reaches it, or a camp
 that moves in beside the barbarians' conquest. A target merely picked on
-the map — or a camp record whose riders are gone — signs nothing.
+the map — or a camp record whose riders are gone — signs nothing. The road
+is **shared**: the partner city books the same route on its own `tradeRoutes`
+(`registerNomadRoute`), so the city screen shows the trade yield, not just a
+toast — as with any other caravan delivering to that city.
 
 |Bought cities
 |A city the nomads bought pays **1 gold per head per turn** until it is
@@ -500,15 +503,21 @@ paid doors remain, the maps door does not (the chart WAS the gift).
 |**First blood** (any camp unit injured or missing — combat's signature),
 or refusals beyond the clan's tolerance (Mongol: one, Sámi: two,
 Bedouin: three).
-|**Raids** for 12 rounds: the camp wakes, attacks anything adjacent
-(`moveUnit`, `canUnitMoveTo`-gated so a wide river cannot stall the
-march), and at the gates steals **15% of the treasury (5–30 gold)** every
-3 rounds (`NOMAD_ANGRY`, `NOMAD_RAID`) — **but never from a city with troops
-on its tile**: a garrison holds the stores (and no raid cooldown is spent),
-so the raiders must fight it first. A successful plunder is a **blocking
-modal at that city** (`openAudience`, one line to read), with the camera
-taken there even when auto-camera is off — not a passing toast. Then the
-camp is gone — and anger never earns a return visit.
+|**War** for 12 rounds, fought **per camp as a pack**. A strike on one of its
+riders is remembered (`onCampUnitAttacked`): the attacker's unit — or, if it
+fired from inside its own city, **that city** — becomes the group's target,
+and the whole camp converges on it. Otherwise the group re-scores every
+`NOMAD_WAR_RETARGET_ROUNDS` (3): the **weakest reachable town it can storm**
+(walls + garrison + population, against the pack's combined attack,
+`NOMAD_WAR_CITY_ODDS` = 0.5) is assaulted with `moveUnit`; if **every town is
+too strong** the group hunts the easiest lone soldier instead. A group whose
+odds do not make sense **withdraws** for `NOMAD_RETREAT_ROUNDS` (2) rather
+than suiciding. An ungarrisoned city too strong to storm is still plundered
+for **15% of the treasury (5–30 gold)** every 3 rounds — **never from a city
+with troops on its tile** (`cityGarrisoned`). A successful plunder is a
+**blocking modal at that city**, camera panned there even with auto-camera
+off. A captured city joins `ownedCityIds` and pays tribute. Then the camp is
+gone — and anger never earns a return visit.
 |===
 
 == 4. Rules and boundaries

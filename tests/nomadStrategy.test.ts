@@ -116,17 +116,18 @@ describe('Nomads — the strategy brain', () => {
     leaveGate(engine); // the player answered and walked away
     expect(eventsOf(events, 'NOMAD_STRATEGY')).toHaveLength(0);
 
-    // First blood — and the review does NOT wait for the cadence.
+    // First blood — the review does NOT wait for the cadence, and it happens
+    // BEFORE the economy so the provocation round cannot still table a deal.
     horde(engine)[0].health = 60;
-    nm.processRound(7); // goAngry (economy still saw a peaceful world)
+    nm.processRound(7);
     expect(nm.isAngry).toBe(true);
-    expect(nm.currentStance).toBe('roads');
-
-    nm.processRound(8); // the very next economy phase re-reviews
     const shifts = eventsOf(events, 'NOMAD_STRATEGY');
     expect(shifts).toHaveLength(1);
     expect(shifts[0].data.stance).toBe('bribery');
     expect(nm.currentStance).toBe('bribery');
+
+    nm.processRound(8); // the new doctrine holds (no announcement spam)
+    expect(eventsOf(events, 'NOMAD_STRATEGY')).toHaveLength(1);
   });
 
   it('the camp musters soldiers under the steel stance — but never past the limit', async () => {

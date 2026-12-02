@@ -2208,13 +2208,19 @@ come from, how they play and how they are drawn — is
   (245 for the Mongols). Nobody at the gate, no door at all.
 * **Prices remember closed hands**: `NOMAD_REFUSAL_PRICE_PENALTY` (0.25) per
   refusal on knowledge and hire prices — four refusals double them — and an
-  **angry** tribe tables no knowledge and no maps: only spears, raids
-  (`NOMAD_RAID_ROUNDS` = 12, 15 % of the treasury every 3 rounds) and
-  bribes. A raid takes nothing from a city **garrisoned by troops on its
-  tile** — the garrison drives them off first (`cityGarrisoned`); a raid
-  that lands opens a **blocking modal** at the plundered city and pans the
-  camera there. Clan tolerances before they turn: Bedouin 3, Sámi 2,
-  Mongol 1.
+  **angry** tribe tables no knowledge and no maps: only spears, war and
+  bribes (`NOMAD_RAID_ROUNDS` = 12). Each camp remembers who struck it — and
+  the city the attacker fired from — and answers **as a pack**
+  (`onCampUnitAttacked`). Otherwise it re-scores every
+  `NOMAD_WAR_RETARGET_ROUNDS` (3): it storms the **weakest reachable town**
+  it can beat (`NOMAD_WAR_CITY_ODDS` = 0.5 against walls + garrison + pop),
+  or if none can be beaten it hunts the easiest lone soldier; a group that
+  cannot win **withdraws** for `NOMAD_RETREAT_ROUNDS` (2). A captured city
+  joins the tribe's tribute ledger. Plunder (15 % of the treasury every
+  3 rounds) is the fallback for an ungarrisoned city too strong to storm;
+  it takes nothing from a city **garrisoned by troops on its tile**
+  (`cityGarrisoned`) and opens a **blocking modal** with camera pan.
+  Clan tolerances before they turn: Bedouin 3, Sámi 2, Mongol 1.
 * **What a camp costs you**: `NOMAD_CAMP_FOOD_COST` (1) of food **per pair of
   riders per turn** (`ceil(riders / NOMAD_FOOD_PER_PAIR)`, so the first two
   riders cost 1 and a three-rider horde costs 2) while they camp within the
@@ -2236,7 +2242,9 @@ come from, how they play and how they are drawn — is
   broke tribe (< 80 gold) asks you for 60. Every new route is gated on a
   **real visit** (`hasNomadAtCity`): a nomad unit must stand at the city —
   the bazaar that delivers there, or the camp that moves in beside a
-  barbarian conquest. Picking a target or moving a camp record on paper is
+  barbarian conquest. The road is **booked on both sides**
+  (`registerNomadRoute`): the partner city shows the trade yield in its own
+  screen. Picking a target or moving a camp record on paper is
   not a visit; no route, no payout.
 * Relationship memory: any deal → `friendly` and one return visit (+30
   rounds) with a radius-14 chart; refusals beyond the clan's tolerance or

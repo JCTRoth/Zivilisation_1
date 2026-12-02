@@ -79,7 +79,7 @@ on `/load` and `/save`.
 
 |Tests + final format documentation
 |*Done.* `tests/saveLoadV6.test.ts` covers the audited gaps; the full suite
-(3,089 tests) passes.
+(3,090 tests) passes.
 |===
 
 === Architecture
@@ -579,7 +579,8 @@ routes.
 |Load reset only part of the engine; AI, production, barbarians, round
 manager and id counters leaked.
 |*Fixed.* `resetForLoad()` covers the same set as new game/restart plus the
-new managers.
+new managers. `initialize()` now resets the same AI memories, caches, queues
+and counters for a fresh game, so restart cannot inherit the previous game.
 
 |C2
 |`TurnManager.restoreState` left deferred start/advance and in-flight flags.
