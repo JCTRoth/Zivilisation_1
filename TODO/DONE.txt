@@ -673,3 +673,192 @@ From TOBECHECKED.txt (now proven by unit tests, moved to DONE):
   Council's Campaign Library card, an offline/reconnecting banner and a
   "new version ready" notice. Plan: doc/OFFLINE_PWA_PLAN.adoc; tests
   tests/pwa/ (38) + e2e/offline.spec.ts (npm run test:offline).
+
+====================
+[2026-12-07] VERIFIED ALREADY DONE — moved out of TODO.txt
+Re-verified against current code (commit on main; monorepo
+packages/shared=@civ1/shared, packages/server=@civ1/server,
+packages/web=@civ1/web). NOT run in a game; "proven in a run" items
+remain in TOBECHECKED.txt. Evidence runs on 2026-12-07:
+`npm run type-check` (tsc --noEmit) clean; `npx vitest run`
+266 files / 3100 tests all pass; `npm run knip` clean (3 config hints).
+(Old `src/...` paths in earlier notes map to packages/shared/...,
+packages/web/src/..., packages/server/src/...; line numbers drift.)
+
+* [DONE] Client/Server Split + NETWORKED MULTIPLAYER + LOBBY.
+  (was TODO.txt "NEXT STEPS #1" + features "Splitting up...",
+   "Networked multiplayer is not yet implemented...", "Lobby system...")
+  Monorepo 3-package split implemented; authoritative server
+  packages/server: `GameRoom` (one GameEngine + tick loop,
+  `advanceTick`, `enableTickClock`), `roomManager`, `roomRepository`,
+  `lobby.ts`, `auth.ts`, `fog.ts`, `classify.ts`, `pubsub.ts`
+  (LocalEventBus + PostgresEventBus), `metrics.ts`, `logger.ts`.
+  Transports: `HttpTransport` (+SSE) and `WsTransport` (WebSocket,
+  packages/server/src/wsTransport.ts), runnable `main.ts`
+  (`npm run dev:server`, PORT/WS_PORT, optional PG_URL + clustering,
+  Docker/K8s + observability). Client remote mode
+  packages/web/src/remoteGame.ts + remoteSession.ts + remoteEvents.ts +
+  remoteProjection.ts: server-authoritative read-only MIRROR engine
+  fed by snapshots + classified fog-filtered events + reconnect
+  catch-up replay; writes via session; `createMemorySaveStore`.
+  Lobby: server `LobbyConfig`, room create/join, signed lobby tokens,
+  web "Join a running game" (GameSetupModal + lobbyApi.joinRoom).
+  Engine already server-shaped: zero document/window in shared engine,
+  headless runtime, injectable RNG, `GameActions=None`
+  (`new GameEngine(null, headlessRuntime, saveStore)`).
+  Commits e.g. 2f79d58 (server/client split), 1843089 (join running
+  game), 8a8ac10 (SQLite), 754b67f (Docker/K8s + observability),
+  25136e5 (portable persistence/multiplayer).
+  NOTE remaining slim tail in TODO.txt item 4 (full determinism;
+  wall-clock fallbacks in browser mode; 2 `MoveAnimator` direct
+  `engine.moveUnit` calls; signed-token vs demo `?seat=` secret,
+  'dev-secret' fallback). Hot-seat multiplayer was already [DONE] above; the
+  "store becomes a projection of the event stream" goal is PARTIAL
+  (mirror engine + applyRemoteEvent + snapshots), see typed-event-bus
+  note in TODO.txt refactoring.
+
+* [DONE] Command layer. `GameEngine.submit(command, context)`
+  (packages/shared/game/engine/GameEngine.ts ~7722) validates
+  `actorId === activePlayer`, `turn === currentTurn`, seq; ownership
+  (`NOT_YOUR_UNIT`/`NOT_YOUR_CITY`/`CIV_NOT_FOUND`/...); typed
+  `Command`/`CommandContext`/`CommandResult` (packages/shared/types/
+  commands.ts); seam `packages/web/src/session.ts`
+  (`GameSession`, `createLocalSession`, `sendCommand`, `isCommandRejection`;
+   ~48 uses; `setRates`, `setCityProduction`, `foundCityWithSettler`,
+   `moveUnit`, research routed through it); remote session
+  `createRemoteSession`; server builds context server-side, never from
+  client payload (packages/server/src/commands.ts); tests
+  tests/commandLayer.test.ts. (was blocker 5 + "UI→engine direct
+  calls... no ownership/turn validation".)
+  NOTE 2 remaining direct calls `MoveAnimator.ts` -> `engine.moveUnit`
+  (local mirror) — TODO.txt item 4c.
+
+* [DONE] Deterministic IDs. (was blocker 2 + `'u_'+Date.now()+Math.random`
+  in TurnManager + AICoordinator army ids.) GameEngine
+  `idCounters`/`unitIdCounters`, `nextUnitId`, `exportIdCounters` /
+  `restoreIdCounters`, persisted in save file; army ids
+  `army_r<round>_<unitId>` (AI/AICoordinator.ts). No `'u_' +
+  Date.now() + Math.random()` anywhere.
+
+* [DONE] SaveStore port + server persistence. (was blocker 3 +
+  stale "no database exists at all".) `packages/shared/ports/saveStore.ts`
+  `SaveStore`, `browserSaveStore`, `createMemorySaveStore`; engine
+  never imports localStorage (only comments); server
+  `InMemorySaveStore`, `packages/server/src/saveStore.ts`,
+  `persistence/sqliteStore.ts` + `postgresStore.ts` + `roomRepository`
+  + `schema.sql`; v4 blob + v1-v4 migrations portable; root server.db.
+  NOTE "database backup/restore export-import" is a SEPARATE open
+  feature (TODO.txt item 13).
+
+* [DONE] Simulation-clock timers. (was blocker 4.) `scheduleTickDeadline`
+  / `ticksFor` / `advanceTick`, `tickClockEnabled`, `usesTickClock`;
+  `scheduleCorpseRemoval` (DEFEATED_UNIT_REMOVAL_DELAY_MS=1500 as sim
+  deadline in server mode); `sleep()` on sim clock; `aiTurnTimeoutMs`
+  as tick deadline in server mode; `GameRuntime` port
+  (`packages/shared/ports/runtime.ts`, `headlessRuntime`); saved
+  "simulation clock" deliberately not serialized.
+  NOTE wall-clock fallbacks remain in browser mode + `waitForIdle`
+  (TODO.txt item 4b).
+
+* [DONE] Deterministic seeded RNG for gameplay. `Rng.ts`; engine
+  `_rng`/`rng`, `seedRng` ("Set by the lobby"; `mulberry32` /
+  `createGameplayRng` in Rng.ts; `useSeededRandom` test helper +
+  `rngSeed` setting, persisted/restored); combat
+  `CombatSystem.resolveUnitRound` +
+  `resolveCityRound` are PASSED `random: this.rng` (no longer fall
+  back to `Math.random` at the call sites; `context.random ??
+  Math.random` only inside CombatSystem); most other rolls use
+  `(gameEngine.rng ?? Math.random)`. `ProposalScoring` is deterministic
+  (was `Math.random()*100<willingness`); `DisasterManager` private
+  stream; map gen seed-pinned (mostly). `Math.random` total now 46 in
+  packages/shared/game + 2 in shared (incl. comments); 3 raw sites
+  bypass the engine + `_rng` unseeded default + 18 `?? Math.random`
+  fallbacks + 9 `= Math.random` defaults.
+  NOTE NOT 100% yet — TODO.txt item 4a.
+
+* [DONE] Delete legacy classes + dead-code hygiene. (was refactoring
+  "Delete legacy classes src/game/City.ts, Civilization.ts, Unit.ts,
+  Terrain.ts — dead code, still whitelisted in knip.json".) No
+  City.ts / Civilization.ts / Unit.ts / Terrain.ts anywhere; types now
+  in packages/shared/types; knip clean, no whitelist; `npm run knip`
+  passes; no `eslint-errors.txt`. (City/Civilization/Unit/Terrain
+  ARE still names of live TYPES, not legacy classes.)
+
+* [DONE] Water transport MISSION LAYER + cargo UI. AI loads units into
+  transports and ferries them (`planInvasionMission`,
+  `tryInvasionFerryAction`, `loadFerry`/`unloadFerry`, `embarkedOn`,
+  `cargoUnitIds`, capacity `holdCapacityFor`, `canLoadFerry`;
+  pinned tests tests/ai/navalInvasionSequence.test.ts,
+  aiNavalTransport, aiIslandStrategy, aiNavalInvasion); Unit
+  Selection Modal + city Units tab for cargo. (was WATER STUFF
+  "The AI should load units into transport ships" + Unit Selection
+  Modal DONE.)
+  NOTE remaining Civ1 transport-spec gaps open in TODO.txt item 9
+  (trireme sinking + Lighthouse + cargo wipe + ship chaining + exact
+  coordinate-alignment + sleeping auto-boarding + individual-combat
+  verification).
+
+--------------------
+Original "Planing Server Client Splitup" planning text (preserved verbatim;
+the plan has now been implemented — see [DONE] Client/Server Split above;
+remaining tail in TODO.txt item 4):
+
+Planing Server Client Splitup
+
+Five blockers to fix before the split (all cheap, all in shared code)
+1. Determinism — 27 Math.random in src/ (was 48; engine is down to a handful).
+   CombatSystem accepts context.random but GameEngine.ts:6100,6388 never passes
+   it, so combat rolls are unseeded today (CombatSystem.ts:214 falls back to
+   Math.random). Route every gameplay roll through one engine RNG seeded from
+   the lobby seed; tests already prove this works (useSeededRandom).
+   [STATUS 2026-12-07: combat IS passed rng; seeded RNG exists; ~46
+    Math.random remain; NOT 100% — TODO.txt item 4a.]
+2. IDs — 'u_' + Date.now() + '_' + Math.random() (TurnManager.ts:1123). Replace
+   with a deterministic counter; same for AICoordinator army-group ids
+   (AICoordinator.ts:246). [STATUS 2026-12-07: DONE.]
+3. Storage — engine calls localStorage directly (GameEngine.ts:9026,9045).
+   Extract a SaveStore interface; server implements it, browser keeps
+   localStorage. The v4 blob + v1–v4 migrations are already portable.
+   [STATUS 2026-12-07: DONE.]
+4. Timers — DEFEATED_UNIT_REMOVAL_DELAY_MS corpse timer, aiTurnTimeoutMs
+   (TurnManager.ts:477), and the visual sleep() pacing must become simulation
+   ticks/deadlines, not wall clock. [STATUS 2026-12-07: largely DONE in
+   server/tick mode; browser fallbacks remain — TODO.txt item 4b.]
+5. Command layer — the seam now exists (src/utils/session.ts, types/commands.ts,
+   tests/commandLayer.test.ts, ~13 call sites in 4 files) but the UI→engine
+   direct calls (moveUnit, setRates, setCityProduction, foundCityWithSettler…)
+   still have no ownership/turn validation. Introduce submit(command, {civId,
+   turn, seq}) with validation; components call session.send(cmd) instead.
+   This is also the seam that fixes the Zustand question from before
+   — the store becomes a projection of the event stream, whatever the transport.
+   [STATUS 2026-12-07: submit()+validation DONE; ~48 sendCommand uses;
+   seam is packages/web/src/session.ts; store-projection PARTIAL;
+   2 MoveAnimator direct calls remain — TODO.txt item 4c.]
+
+I surveyed the whole project (70k lines, 154 test files, 52 engine files). The good news: the engine is already a server-shaped program — zero document/window coupling in src/game/engine/, it runs headless in 154 node-env tests and two scripts/*.mjs runners, TurnManager already drives all civs including AI in one phased loop, map gen is seed-pinned, and combat/AI already accept injectable RNG. You are not rewriting a browser app into a server app; you're moving a headless sim out of the browser.
+Proposed layout — 3 packages
+packages/shared/     # engine + rules + data + types, imported by both
+  game/engine/**     # GameEngine, TurnManager, all managers, AI/, MapGenerator
+  data/**, types/**  # balance tables (single source of truth, no drift client/server)
+  GameActions=None   # engine constructor ALREADY takes null (tests do this)
+server/              # new
+  room.ts            # one GameRoom = one GameEngine instance + tick loop
+  commands.ts        # command union + validation (ownership, turn, legality)
+  transport.ts       # WS/HTTP: commands in, classified events out
+  saveStore.ts       # replaces engine's localStorage
+  fog.ts             # per-connection visibility filtering
+  lobby.ts           # room create/join from maptype/seed/civs (today's URL params)
+web/                 # today's src/, minus engine
+  components/, rendering/, stores/, App.tsx, KeyboardHandler.ts
+  session.ts         # client-side transport (same interface as server socket)
+Mapping of what moves vs. stays:
+Package	Contents
+shared	src/game/engine/** (20.3k lines), src/game/** except rendering/, src/data/**, types/**, SquareGrid.ts, save/load code in GameEngine.ts (with storage injected)
+server	nothing today — all new; reuses scripts/run-ai-batch.mjs cadence and tests/helpers/world.ts runTurns() as the tick loop prototype
+web/client	src/components/**, src/game/rendering/** (MapRenderer, MoveAnimator, GlideAnimation), src/stores, src/utils/EngineEventHandlers, KeyboardHandler.ts, App.tsx, UseGameEngine (rewritten to session)
+src/game/City.ts, Civilization.ts, Unit.ts, Terrain.ts (~2,500 dead lines) get deleted in the process, not ported.
+[STATUS 2026-12-07: implemented as packages/shared + packages/server
+ (@civ1/server, has room.ts/commands.ts/transport.ts+wsTransport.ts/
+ saveStore.ts/fog.ts/lobby.ts and persistence/) + packages/web
+ (@civ1/web, session.ts remote/local, remoteGame/...); package names
+ @civ1/* not shared/server/web; legacy classes already deleted.]

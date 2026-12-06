@@ -1,196 +1,271 @@
 TODO.txt — OPEN work only.
   finished .................. DONE.txt
   implemented, needs a run ... TOBECHECKED.txt
-(cleaned up 2026-11-01: EVERY point re-checked against the code. Done items moved
- to DONE.txt, implemented-but-unproven items to TOBECHECKED.txt — everything
- removed is still in the git history of this file. Test suite green at the time
- of the check: 229 files / 2757 tests pass, `tsc --noEmit` clean.)
+(history: cleaned up 2026-11-01, every point re-checked against the code;
+ re-verified against the code 2026-12-07: items that were actually done were
+ MOVED to DONE.txt, stale claims removed, order re-set by priority;
+ test suite green 266 files / 3100 tests, `tsc --noEmit` clean, knip clean.
+ NOTE the repo is a monorepo now: packages/shared (@civ1/shared),
+ packages/server (@civ1/server), packages/web (@civ1/web); old `src/...`
+ paths and line numbers in older notes are stale.)
 
-===================== OPEN BUGS ======================
+===================== OPEN WORK — ordered by priority ====================
+Ordering is my judgment (correctness bugs first, cheap fixes before big
+features, user-facing Civ1 parity before AI polish, architecture last),
+not a hard schedule.
 
-- Two toasts still pass no civId, so in a hotseat/multi-human game every human
-  sees them (they are not tagged to their owner): the nuclear-strike warning
-  (EngineEventHandlers.ts:1139) and "nothing in production"
-  (EngineEventHandlers.ts:1747). Tag them with the owning civ.
+Priority 0 (prerequisite, not a feature): several items below build on
+code that is implemented but not yet PROVEN in a game run — verify first.
+See TODO/TOBECHECKED.txt (13 verification runs; code + tests exist,
+nothing run yet).
 
-===================== NEXT STEPS (priority order) ====================
+--------------------------------------------------------------------
+### 1. [BUG] Two toasts are not tagged to their owning civ
+In a hotseat / multi-human game every human sees them. `notify()` accepts
+an optional `civId` (packages/web/src/utils/NotificationUtils.ts:24);
+both call sites omit it:
+- nuclear-strike warning, packages/web/src/utils/EngineEventHandlers.ts
+  (~line 1263)
+- "nothing in production", onCityProductionIdle,
+  packages/web/src/utils/EngineEventHandlers.ts:1886
+Tag them with the owning civ. (Cheap, confirmed still open 2026-12-07.)
 
-### 1. Client/Server Split
-See the "Planing Server Client Splitup" section at the bottom (5 blockers:
-determinism, IDs, storage, timers, command layer). Blocker 5 now has a seam
-(src/utils/session.ts + types/commands.ts, ~13 call sites), the other four are
-untouched.
+--------------------------------------------------------------------
+### 2. Civ1-manual leftovers (Civ1 parity; sub-ordered small first)
+  a. Find City: add the city search feature. (Civ1-manual item 9; no
+     city search exists anywhere.)
+  b. Global warming: implement the sun indicator and climate change
+     effects. (Civ1-manual item 3; nothing exists. `DisasterManager`
+     has 7 disasters — famine, flood, fire, plague, pirates, volcano,
+     earthquake — none is climate change; `climate` today is a map-gen
+     slider only.)
+  c. Advisors: implement the 6 advisor reports and world reports.
+     (Civ1-manual item 6; no advisor system exists.)
+  (Civ1-manual items 2. Disasters, 5. Diplomacy, 7. Statistics/high
+   score SCREEN, 8. Space race and the tech/gold/gifting parts are DONE
+   — see DONE.txt. NOTE: the high score SYSTEM is not implemented,
+   see item 11.)
 
-### 2. Civ1-manual leftovers
-  3. Global warming: implement the sun indicator and climate change effects.
-  6. Advisors: implement the 6 advisor reports and world reports.
-  9. Find City: add the city search feature.
-  (2. Disasters, 5. Diplomacy, 7. Statistics/high score screen, 8. Space race
-  and the tech/gold/gifting parts are DONE — see DONE.txt / TOBECHECKED.txt;
-  the high score SYSTEM is not implemented, see below.)
+--------------------------------------------------------------------
+### 3. Scout/mercenary grants from huts can exceed the corps cap
+Only production is capped: VILLAGE_OUTCOME.FRIENDLY_MERCENARIES calls
+createUnit with no cap (packages/shared/game/engine/GameEngine.ts
+~5937-5953) and such units are immune to the disbander
+(maintenanceOf(unit) <= 0 is never disbanded,
+packages/shared/game/engine/EconomicManager.ts ~1911). Decide whether
+to convert/dismiss the extras. (Confirmed still open 2026-12-07.)
 
-### 3. Anti-fishing-boat raider mission
-If the AI spots >3 enemy fishing boats (and only minor warships) in a 10x10
-area it should build/send a frigate/galleon/ironclad/destroyer/carrier to
-destroy them and return regularly to destroy more. Only a target-class
-preference exists today (NavalDoctrine.ts:819-821, AIManager.ts:4932-4972) —
-no density scan, no build trigger, no recurring raid station
-(doc/IMPLEMENTATION_AUDIT.adoc:460 still lists it as open).
+--------------------------------------------------------------------
+### 4. Client/Server split — finish the tail
+The split itself, networked multiplayer, lobby, deterministic IDs,
+storage port, tick timers and command layer are DONE (see DONE.txt,
+verified 2026-12-07). Remaining slim items:
+  a. Determinism — NOT 100%: route EVERY gameplay roll through one
+     engine RNG seeded from the lobby seed; prove a seeded run replays
+     identically. Measured 2026-12-07: 46 `Math.random` occurrences in
+     packages/shared/game (incl. comments). Real rolls are seeded when
+     `seedRng` ran, but: 3 raw sites bypass the engine RNG
+     (SquareGrid.ts ~231-232, MapGenerator.ts ~1332); engine `_rng`
+     DEFAULTS to `() => Math.random()` until `seedRng`; 18 `??
+     Math.random` fallbacks; 9 `= Math.random` defaults on standalone
+     helpers. Remove these. (TODO had said 27 left / engine "down to a
+     handful".)
+  b. Timers — fully sim-clock in server mode; `setTimeout` fallbacks
+     remain in browser mode (corpse removal `scheduleCorpseRemoval`,
+     `sleep`, `aiTurnTimeoutMs` watchdog, TurnManager debug reminder)
+     and `waitForIdle` uses wall-clock `Date.now`. Confirm nothing
+     simulation-relevant depends on wall clock in server mode.
+  c. Command layer — 2 remaining UI→engine direct calls bypassing
+     `submit`: MoveAnimator.ts calls `engine.moveUnit` directly (2
+     sites, on the local mirror engine). Route through session/submit
+     or document why not.
+  d. Auth — when `secret` is set, `tokenSeatResolver` requires signed
+     lobby tokens; otherwise `WsTransport` falls back to a DEMO
+     `?seat=` mapping (packages/server/src/wsTransport.ts; code itself
+     says "a real deployment must replace"). `npm run dev:server`
+     always passes `secret = process.env.GAME_SERVER_SECRET ??
+     'dev-secret'`. Require a real `GAME_SERVER_SECRET` for any real
+     deployment; ensure no production path constructs `WsTransport`
+     without `secret`.
 
-### 4. Multi-Group Offensives — pincer / >2 fronts
-Two army groups form and a secondary front now opens automatically
-(AIManager.ts:715-765, MAX_SECONDARY_FRONTS = 2), but there is no
-pincer/encirclement scripting and no third group (audit:429).
+--------------------------------------------------------------------
+### 5. Anti-fishing-boat raider mission
+If the AI spots >3 enemy fishing boats (and only minor warships) in a
+10x10 area it should build/send a frigate/galleon/ironclad/destroyer/
+carrier to destroy them and return regularly to destroy more. Only a
+target-class preference exists today (`attackerRole === 'raider'` +
+fisher_boat bonus, packages/shared/game/engine/AI/NavalDoctrine.ts
+~815-825) — no density scan, no build trigger, no recurring raid
+station. (doc/IMPLEMENTATION_AUDIT.adoc still lists it as open; no
+Galleon unit exists.)
 
-### 5. AI subsystem overhaul loop (next modules)
-Run the same 3-phase framework (Prompts.txt) against War/Military first, then
-Tech/Research, then Economy/Production. Settler Governor (doc/AI_SETTLER_
-INTEGRATION.adoc + doc/space-bunny-free_ai_gov.adoc) and Naval
-(doc/NAVAL_AI_OVERHAUL.adoc) are DONE — the naval report itself recommends
-War/Military as the next module (NAVAL_AI_OVERHAUL.adoc:233-240).
+--------------------------------------------------------------------
+### 6. Multi-Group Offensives — pincer / >2 fronts
+Two army groups form and a secondary front opens automatically
+(AIManager.ts `secondaryGroupTargets` ~992-1025, MAX_SECONDARY_FRONTS
+= 2; packages/shared/game/engine/AI/AIManager.ts), but there is no
+pincer/encirclement scripting and no third group.
 
-### 6. Land transportation units
-No land transport unit exists (doc/IMPLEMENTATION_AUDIT.adoc:231-233;
-canLoadFerry hard-requires naval === true, GameEngine.ts:3213).
+--------------------------------------------------------------------
+### 7. AI subsystem overhaul loop (next modules)
+(After the TOBECHECKED verification runs for the current AI work.)
+Run the same 3-phase framework (TODO/Prompts.txt) against War/Military
+first, then Tech/Research, then Economy/Production. Settler Governor
+(doc/AI_SETTLER_INTEGRATION.adoc + doc/space-bunny-free_ai_gov.adoc)
+and Naval (doc/NAVAL_AI_OVERHAUL.adoc) are DONE — the naval report
+itself recommends War/Military as the next module (:233-240).
+Water-rich scouting gaps also remain (see item 9h).
 
-### 7. Scout/mercenary grants from huts can exceed the corps cap
-Only production is capped: FRIENDLY_MERCENARIES calls createUnit with no cap
-(GameEngine.ts:5335-5346) and such units are immune to the disbander
-(maintenance <= 0 is never disbanded, EconomicManager.ts:1850). Decide whether
-to convert/dismiss the extras.
+--------------------------------------------------------------------
+### 8. Land transportation units
+No land transport unit exists (canLoadFerry hard-requires
+UNIT_PROPS[ferry.type].naval === true,
+packages/shared/game/engine/GameEngine.ts ~3681-3703; no land-transport
+unit in packages/shared/data/UnitConstants.ts). (Was Civ1 item 6 +
+"Add new units for land transportation".)
 
-===================== FEATURES / FUNCTIONAL (open) ====================
+--------------------------------------------------------------------
+### 9. Water stuff (Civ1 transport backend) — verify spec + fill gaps
+The MISSION LAYER is DONE and pinned by tests (planInvasionMission /
+tryInvasionFerryAction, AIManager.ts; engine.loadFerry/unloadFerry;
+tests/ai/navalInvasionSequence.test.ts; moved to TOBECHECKED for a
+game run), and the Unit Selection Modal / cargo UI is DONE (unit stack
+modal + city Units tab, see DONE.txt). Cargo is modeled with an
+`embarkedOn` flag + `cargoUnitIds`, NOT pure coordinate alignment, and
+combat is no-stack-death + individual 1-on-1. The Civ1 backend rules
+below are the REMAINING SPEC to check against / implement:
+  a. Trireme deep-ocean sinking — NOT implemented: early-game trireme
+     sink probability on deep ocean; on sink, delete ship + all land
+     units sharing coordinates. Nothing sinks triremes today.
+  b. Lighthouse counter — NOT implemented: LIGHTHOUSE world wonder
+     exists (packages/shared/data/BuildingConstants.ts:39) but nothing
+     sets trireme sinking to 0%; it is needed only once (a) exists.
+  c. Cargo wipe on combat loss — NOT implemented (no sinking; need to
+     confirm transport destruction removes cargo in all combat paths).
+  d. Individual combat verification — current no-stack-death + 1-on-1;
+     verify transport is targeted directly and escorts don't absorb
+     hits. (Spec says no Civ1 "Death Stack".)
+  e. Tile sharing / capacity — currently `embarkedOn` +
+     `cargoUnitIds`, NOT pure X/Y alignment; holdCapacityFor; verify
+     against the Civ1 spec or accept the difference. Capacity cap
+     already blocks boarding when full.
+  f. Sleeping automatic boarding — sleeping land units in a city
+     automatically board a departing transport ship? Verify current
+     `embarkedOn` handling vs the Civ1 behavior. (A partial
+     sleeping-cargo path exists; see `canLoadFerry`.)
+  g. Ship chaining ("Infinite Movement Exploit") — DECIDE whether to
+     replicate; Civ1 lets slept units re-assign between transports on
+     the same tile for unlimited movement. Not implemented today.
+  h. Water-rich naval scouting (AI) — scout pickets + systematic
+     sweep exist (NavalDoctrine.ts `desiredScouts` ~333-340,
+     AIManager ~5139-5203; landmassCount > 1), but detection is
+     landmass-based, NO fisher boats are used for scouting, and NO
+     Galleon unit exists. (Partial; also see item 5.)
 
-Long-term engine/game:
-* Splitting up the game into client and server so that the game can be played over network.
-* Networked multiplayer is not yet implemented, but the game engine is designed to support it.
-* Lobby system for multiplayer games (list of available games, create and join).
-  (the only "lobby" today is the local hotseat per-seat setup screen).
-* Replay to play replays — use the save game, turn log and map download for the replay stuff.
-* Hall of fame for multiplayer games (list of high scores, submit to a server).
-* High score system for single player games (list of high scores + submit to a
-  server) — claimed DONE in DONE.txt but NO highscore code exists in the repo
-  (only the live score on the result screen and a CSV scoreboard export;
-  doc/IMPLEMENTATION_AUDIT.adoc:357-359). Moved back here 2026-11-01.
-* Database backup and restore system, export and import of the database.
-  (no database exists at all — no IndexedDB, nothing).
+--------------------------------------------------------------------
+### 10. Replay to play replays
+Use the save game, turn log and map download for replay. Partial infra
+exists (server event outbox + `/events?after=` reconnect replay,
+`applyRemoteEvent`, GameLogger) but no replay-to-play feature.
 
-Gameplay:
-* Add new units for land transportation of units (see Next Step 6).
-* Select the civ on the start screen also by the player's country via IP
-  address — the browser-language half is DONE (src/data/CivilizationByLanguage.ts),
-  IP geolocation was never implemented.
+--------------------------------------------------------------------
+### 11. High score system (single player)
+List of high scores + submit to a server. NO highscore code exists
+(only the live score on the result screen + CSV progression export;
+doc/IMPLEMENTATION_AUDIT.adoc:357-359). NOTE: DONE.txt currently has a
+"[NOT DONE] High score system" entry — it stays not-done; see item 12
+for the server half. (Civ1-manual statistics/high-score SCREEN is
+done; this is the persistence/submission half.)
 
-AI strategy:
-* Water-rich map systemic scouting is only half there: scout hulls exist for
-  archipelagos (NavalDoctrine.ts:333-340) but detection is landmass-based, no
-  fisher boats are ever used for scouting (AIManager.ts:5459-5462) and no
-  Galleon unit exists in src/data/UnitConstants.ts.
-* See Next Steps 3 and 7 for the fishing-boat raider and hut-grant cap gaps.
+--------------------------------------------------------------------
+### 12. Hall of fame (multiplayer)
+List of high scores, submit to a server. No code exists. (Server has
+room persistence, auth, pub/sub — reusable; but no hall-of-fame API.)
 
-UI:
+--------------------------------------------------------------------
+### 13. Database backup and restore system
+Export and import of the database. NOTE stale claim removed: a database
+DOES exist now (packages/server persistence: SQLite + Postgres,
+roomRepository, schema.sql; root server.db) — but no backup / restore /
+export-import feature. (Rooms are restored from saves on boot,
+roomManager.restoreAll; that is not a DB backup feature.)
+
+--------------------------------------------------------------------
+### 14. Select civ by player's country via IP address
+Browser-language half is DONE (packages/shared/data/
+CivilizationByLanguage.ts; GameSetupModal; tests); IP geolocation was
+never implemented. (DONE.txt has the partial note; keep it consistent.)
+
+--------------------------------------------------------------------
+### 15. UI polish (lower priority; several are eyeball checks)
 - improve building stuff ui in cities — a full Buildings tab exists
-  (CityModal.tsx:604-814, building cards/sell/effects/wonders) but "improve"
-  was re-asserted after it; eyeball it (TOBECHECKED.txt).
+  (packages/web/src/components/ui/gamemodals/CityModal.tsx ~761-892;
+  building cards/sell/effects/wonders) but "improve" was re-asserted;
+  eyeball it (also TOBECHECKED.txt).
+- Game modals visual polish: doc/MODALS.adoc has the screenshots
+  table, dialog list and a ranked list of missing modals; shared shell
+  ModalShell.tsx over many components — "make them a joy for the
+  eyes" is subjective, check in game (also TOBECHECKED.txt).
 
-REFACTORING / ARCHITECTURE (all open — line counts grew since the last check):
-* Split GameEngine.ts (now 9,371 lines) — extract FogOfWar, TradeRoute, Village managers.
-* Split AIManager.ts (now 11,121 lines) — separate turn orchestration from
-  movement/combat logic.
-* Delete legacy classes (src/game/City.ts, Civilization.ts, Unit.ts, Terrain.ts —
-  dead code, still whitelisted in knip.json).
-* Medium-Term: client/server split for networked multiplayer; replay system.
-* Architectural: introduce a typed event bus (replace the single onStateChange
-  callback — still the only mechanism), add proper log level management (only a
-  boolean debug gate in DevLog.ts exists), consider an ECS pattern for the
-  engine, profile and optimize AI turn performance.
+===================== REFACTORING / ARCHITECTURE (all open; ongoing; lower priority than features) ====================
+(Progress already made: monorepo packages/shared|server|web; client/
+server split; ~15 engine managers extracted from GameEngine; dead
+legacy classes deleted; knip clean — see DONE.txt. But the core
+monoliths remain.)
+* Split GameEngine.ts (now 10,530 lines) — extract FogOfWar, TradeRoute,
+  Village managers. (packages/shared/game/engine/GameEngine.ts)
+* Split AIManager.ts (now 11,760 lines) — separate turn orchestration
+  from movement/combat logic. (packages/shared/game/engine/AI/AIManager.ts)
+* Typed event bus (PARTIAL): shared engine still has the single
+  `onStateChange` callback; server has classify + fog + `OutboundEvent`
+  + `LocalEventBus`/`PostgresEventBus`. Finish a typed bus in the
+  engine; store becomes a projection of the event stream.
+* Proper log level management (currently a boolean debug gate in
+  packages/shared/utils/DevLog.ts + separate server logger).
+* Consider an ECS pattern for the engine.
+* Profile and optimize AI turn performance.
+(NOTE: "Delete legacy classes City.ts/Civilization.ts/Unit.ts/Terrain.ts"
+ is DONE — moved to DONE.txt; no knip whitelist anymore.)
 
 --------------------
-WATER STUFF (Civ1 transport backend design spec)
---------------------
+WATER STUFF (Civ1 transport backend design spec) — see item 9; kept for reference
 
 The mission layer is DONE: the AI loads units into transport ships and ferries
-them (planInvasionMission / tryInvasionFerryAction / loadFerry, AIManager.ts
+them (planInvasionMission / tryInvasionFerryAction / loadFerry, AIManager
 :3376/:3743, tests/ai/navalInvasionSequence.test.ts) — moved to TOBECHECKED
 for a game run. The Civ1 backend rules below are the remaining spec to check
-against:
+against (also itemized in item 9):
 
-* The AI should load units into transport ships
-Here is the technical breakdown of the Civ 1 transport backend systems, adapted strictly for your game's specific rules (removing stack death and adding the unit selection modal):
 ## 1. The Active Container & Array System
 In the Civ 1 engine, units do not possess an "embarked" flag status like in modern games. Instead, the game relies on a strict coordinate alignment :
-* **Tile Sharing Logic:** A land unit is considered "on board" a transport ship if its grid coordinates (X, Y) match the transport's grid coordinates exactly over a water tile.
-* **Capacity Cap Enforcement:** The engine actively checks the transport's data array capacity whenever a land unit moves onto its tile. If a ship already has its maximum number of land units sharing its X,Y coordinate, the engine treats that tile as an impassable barrier, completely blocking movement.
-* **The sleeping Automatic Boarding:** When a transport ship exits a city tile, the code executes a query check for any land units flagged as sleeping (S key) or Sleep inside that city. If found, the engine changes their coordinates to match the moving ship, dragging them along as cargo automatically.
+* **Tile Sharing Logic:** A land unit is considered "on board" a transport ship if its grid coordinates (X, Y) match the transport's grid coordinates exactly over a water tile. (CURRENT IMPLEMENTATION DIFFERS: `embarkedOn` + `cargoUnitIds`, not pure coordinate alignment — see item 9e.)
+* **Capacity Cap Enforcement:** The engine actively checks the transport's data array capacity whenever a land unit moves onto its tile. If a ship already has its maximum number of land units sharing its X,Y coordinate, the engine treats that tile as an impassable barrier, completely blocking movement. (Capacity exists; `canLoadFerry` rejects when full.)
+* **The sleeping Automatic Boarding:** When a transport ship exits a city tile, the code executes a query check for any land units flagged as sleeping (S key) or Sleep inside that city. If found, the engine changes their coordinates to match the moving ship, dragging them along as cargo automatically. (NOT VERIFIED; see item 9f.)
 
 ### 🆕 Unit Selection Modal (Cargo Management UI) — DONE (unit stack modal + city Units tab, see DONE.txt)
 Because multiple units can share the exact same transport tile, a **Unit Selection Modal** is required for player interaction.
 * **Trigger:** When a player selects a transport ship and issues an "Unload" or "Activate" command.
 * **Functionality:** A modal popup appears displaying the icons and stats of the land units currently assigned to that ship's coordinates. The player selects the specific unit they wish to wake up or unload, preventing accidental activation of the wrong unit in a crowded tile.
 
-## 2. Deep Ocean Sinking Formula (Trireme Math) — not implemented yet?
+## 2. Deep Ocean Sinking Formula (Trireme Math) — NOT implemented (item 9a/9b)
 The early-game Trireme uses a specific probability check if it finishes its turn on a deep ocean tile (dark blue) rather than a coastal tile (light blue):
 * **The Cargo Wipe:** If the RNG determines the ship sinks, the engine executes a deletion loop for that tile's coordinates. It deletes the ship unit first, then systematically deletes every single land unit ID sharing those exact coordinates. **If the ship sinks, all units inside the ship are destroyed instantly.**
 * **The Lighthouse Counter:** Building The Lighthouse World Wonder modifies this logic. The wonder acts as a flag modifier that shifts the Trireme’s sinking probability function to 0%, making early-game deep-ocean transport perfectly safe.
 
-## 3. Combat Resolution (Individual Defense)
+## 3. Combat Resolution (Individual Defense) — verify (item 9c/9d)
 *Note: The classic Civ 1 "Death Stack" mechanic does not exist in this game.*
-* **Individual Combat:** When an enemy naval unit attacks a tile containing your transport ship and any escort vessels, combat is resolved strictly on a 1-on-1 basis. The attacker engages the specific unit occupying the defensive slot; escort ships do not automatically absorb hits for the transport.
-* **Destruction Consequence:** If the transport ship is directly attacked and loses the combat resolution calculation, it is destroyed. Because of the Cargo Wipe logic, all land units stored in its coordinate array are instantly destroyed alongside it.
+* **Individual Combat:** When an enemy naval unit attacks a tile containing your transport ship and any escort vessels, combat is resolved strictly on a 1-on-1 basis. The attacker engages the specific unit occupying the defensive slot; escort ships do not automatically absorb hits for the transport. (CURRENT: no-stack-death + 1-on-1; verify transport targeting.)
+* **Destruction Consequence:** If the transport ship is directly attacked and loses the combat resolution calculation, it is destroyed. Because of the Cargo Wipe logic, all land units stored in its coordinate array are instantly destroyed alongside it. (Cargo-wipe NOT implemented; see item 9c.)
 
-## 4. The Infinite Movement Exploit: "Ship Chaining" — decide whether to replicate
+## 4. The Infinite Movement Exploit: "Ship Chaining" — decide whether to replicate (item 9g)
 Because of how the Civ 1 engine resets and checks unit movement points (MP), players can take advantage of a logic loophole:
 * **The Movement Variable Reset:** When a transport ship moves, it consumes its own MP. However, the land units sitting inside the transport do not consume their land-based MP.
 * **The Relay Hand-off:** If you park two transport ships on the exact same tile, you can manually "wake up" (W key) the land units inside Transport A. The engine sees them as standing on a valid transport tile, so they still have full movement points. You can then command them to "Sleep" again, and the engine will register them as occupying Transport B.
 * **The Infinite Loop:** By lining up ships across the entire ocean map—each spaced exactly at the maximum movement range of the previous ship—you can hand off units from ship to ship. The engine allows you to move an army across a massive ocean map in a single turn, bypassing the turn timer mechanics entirely.
 
-
 --------------------
-Planing Server Client Splitup
---------------------
-
-Five blockers to fix before the split (all cheap, all in shared code)
-1. Determinism — 27 Math.random in src/ (was 48; engine is down to a handful).
-   CombatSystem accepts context.random but GameEngine.ts:6100,6388 never passes
-   it, so combat rolls are unseeded today (CombatSystem.ts:214 falls back to
-   Math.random). Route every gameplay roll through one engine RNG seeded from
-   the lobby seed; tests already prove this works (useSeededRandom).
-2. IDs — 'u_' + Date.now() + '_' + Math.random() (TurnManager.ts:1123). Replace
-   with a deterministic counter; same for AICoordinator army-group ids
-   (AICoordinator.ts:246).
-3. Storage — engine calls localStorage directly (GameEngine.ts:9026,9045).
-   Extract a SaveStore interface; server implements it, browser keeps
-   localStorage. The v4 blob + v1–v4 migrations are already portable.
-4. Timers — DEFEATED_UNIT_REMOVAL_DELAY_MS corpse timer, aiTurnTimeoutMs
-   (TurnManager.ts:477), and the visual sleep() pacing must become simulation
-   ticks/deadlines, not wall clock.
-5. Command layer — the seam now exists (src/utils/session.ts, types/commands.ts,
-   tests/commandLayer.test.ts, ~13 call sites in 4 files) but the UI→engine
-   direct calls (moveUnit, setRates, setCityProduction, foundCityWithSettler…)
-   still have no ownership/turn validation. Introduce submit(command, {civId,
-   turn, seq}) with validation; components call session.send(cmd) instead.
-   This is also the seam that fixes the Zustand question from before
-   — the store becomes a projection of the event stream, whatever the transport.
-
-I surveyed the whole project (70k lines, 154 test files, 52 engine files). The good news: the engine is already a server-shaped program — zero document/window coupling in src/game/engine/, it runs headless in 154 node-env tests and two scripts/*.mjs runners, TurnManager already drives all civs including AI in one phased loop, map gen is seed-pinned, and combat/AI already accept injectable RNG. You are not rewriting a browser app into a server app; you're moving a headless sim out of the browser.
-Proposed layout — 3 packages
-packages/shared/     # engine + rules + data + types, imported by both
-  game/engine/**     # GameEngine, TurnManager, all managers, AI/, MapGenerator
-  data/**, types/**  # balance tables (single source of truth, no drift client/server)
-  GameActions=None   # engine constructor ALREADY takes null (tests do this)
-server/              # new
-  room.ts            # one GameRoom = one GameEngine instance + tick loop
-  commands.ts        # command union + validation (ownership, turn, legality)
-  transport.ts       # WS/HTTP: commands in, classified events out
-  saveStore.ts       # replaces engine's localStorage
-  fog.ts             # per-connection visibility filtering
-  lobby.ts           # room create/join from maptype/seed/civs (today's URL params)
-web/                 # today's src/, minus engine
-  components/, rendering/, stores/, App.tsx, KeyboardHandler.ts
-  session.ts         # client-side transport (same interface as server socket)
-Mapping of what moves vs. stays:
-Package	Contents
-shared	src/game/engine/** (20.3k lines), src/game/** except rendering/, src/data/**, types/**, SquareGrid.ts, save/load code in GameEngine.ts (with storage injected)
-server	nothing today — all new; reuses scripts/run-ai-batch.mjs cadence and tests/helpers/world.ts runTurns() as the tick loop prototype
-web/client	src/components/**, src/game/rendering/** (MapRenderer, MoveAnimator, GlideAnimation), src/stores, src/utils/EngineEventHandlers, KeyboardHandler.ts, App.tsx, UseGameEngine (rewritten to session)
-src/game/City.ts, Civilization.ts, Unit.ts, Terrain.ts (~2,500 dead lines) get deleted in the process, not ported.
+(The former "Planing Server Client Splitup" planning section has been
+implemented — packages/server + packages/web + packages/shared, networked
+multiplayer, lobby, command layer, deterministic IDs, storage port, tick
+timers; moved to DONE.txt 2026-12-07. Remaining slim tail = item 4 above.
+Original planning text preserved in DONE.txt.)
