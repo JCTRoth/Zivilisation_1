@@ -67,4 +67,4 @@ Note: the former "Still to do (bigger)" block (naval invasion, multi-group
 offensives, army composition by era, economy buildings earlier, scout/mercenary
 grants over the corps cap) — the first four were verified implemented on
 2026-11-01 and the first three moved here; the corps-cap gap is still OPEN in
-TODO.txt (item 3, renumbered 2026-12-07).
+TODO.txt (item 3).
