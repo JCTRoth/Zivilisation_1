@@ -45,6 +45,13 @@
  *     1 hull for 1-3 islands, 2 for 4-6, 3 for 7+, plus 1 per invasion target
  *     (and +1 per two further targets for reinforcement waves). A sea world
  *     with dark water still wants 1 scout-transport to go and chart it.
+ *
+ *  4. **Fishing raids.** More than one enemy fisher boat in a 10x10 window with
+ *     no major warship is a fleet worth hunting. `scanFishingRaidClusters`
+ *     finds it; the doctrine reserves ONE frigate-class hull for it; `AIManager`
+ *     keeps a recurring station in its naval memory so the same hull returns
+ *     when the boats spawn again. Pressure alone could not do this: a school of
+ *     fisher boats has 0 attack, so it never moved the fleet-ratio term.
  */
 
 /** One naval unit the civ could actually build right now. */
@@ -124,6 +131,17 @@ export interface NavalDoctrineInput {
   /** Own fleet quality: summed attack power (defaults to hull count). */
   ownFleetPower?: number;
 
+  /**
+   * Enemy fishing fleets dense enough to be worth a dedicated raider.
+   *
+   * Supply comes from `AIManager`'s 10x10 density scan (see
+   * {@link scanFishingRaidClusters}); absent on a map with no fishing boats.
+   * One raider hull is added to the fleet mix while a cluster is live.
+   */
+  fishingRaidClusters?: readonly FishingRaidCluster[];
+  /** Fishing-raider hulls this civ already has afloat (to avoid building more). */
+  ownFishingRaiders?: number;
+
   /** The strongest hull the civ has the technology for; null = cannot build ships. */
   bestAvailableShip: AvailableShip | null;
   /** The cheapest hull the civ has the technology for; null = no ships at all. */
@@ -151,6 +169,8 @@ export interface NavalDoctrineResult {
   wantRaiders?: number;
   /** The full role split, for the caller that builds hulls. */
   mix?: FleetMix;
+  /** The fishing fleet worth raiding, when the density scan found one. */
+  fishingRaid?: FishingRaidCluster | null;
   /** Warships simultaneously affordable (see equation above). 0 = bankrupt. */
   budget: number;
   /** Cheapest-warship budget: hulls affordable even when the best is not. */
@@ -375,6 +395,11 @@ export function navalPressure(input: NavalDoctrineInput): number {
     if (input.seaInvasionTargets > 0) pressure += 0.5 * Math.min(2, input.seaInvasionTargets);
     if (input.colonisableIslands > 0) pressure += 0.5;
   }
+  // A concentrated enemy fishing fleet is a treasury running on water. One
+  // hull of pressure on ANY map: the boats sit in one bay, pay every turn, and
+  // cannot answer a frigate. The hull is reserved in `fleetMix`, so this term
+  // cannot silently inflate the battle line into a museum.
+  if ((input.fishingRaidClusters?.length ?? 0) > 0) pressure += 1.0;
 
   // Floor: a civ moving troops by sea with no warship at all is running an
   // undefended supply line, and fog of war means "I cannot see an enemy fleet"
@@ -482,6 +507,19 @@ export function fleetMix(
   const coreBudget = Math.min(total, Math.max(1, Math.ceil(total * 0.6)));
   let spare = total - coreBudget;
 
+  // An enemy fishing fleet dense enough to justify a raid reserves ONE hull
+  // before the other specialists. It is a dedicated hunter, not extra pressure
+  // on the battle line: a frigate that eats a fishing bay is worth more than a
+  // second screen at home. When the reserved share is empty the hull comes out
+  // of the core, so even a one-hull fleet can answer a raid. Never reserve a
+  // slot the tech cannot fill (a civ with only sails gets a sail, not a gap).
+  const fishingRaid = input.fishingRaidClusters?.[0];
+  const canRaidFishing = (input.warshipOptions ?? []).some(
+    (s) => s.cost > 0 && isFishingRaiderHull(s.type),
+  );
+  const fishingRaiders = fishingRaid && canRaidFishing ? 1 : 0;
+  spare = fishingRaiders > spare ? 0 : spare - fishingRaiders;
+
   // One of each specialist role the situation calls for, in the order they stop
   // being replaceable: a scout finds the war, a raider sinks the enemy's supply
   // line, a carrier gives the fleet an air arm. Further hulls of a role come
@@ -489,10 +527,11 @@ export function fleetMix(
   // transports).
   const scouts = darkWater ? Math.min(1 + Math.floor(desiredScouts(input) / 2), spare) : 0;
   spare -= scouts;
-  const raiders = enemyShips > 0
+  const merchantRaiders = enemyShips > 0
     ? Math.min(1 + Math.floor(input.enemyTransports / 3), MAX_RAIDERS, spare)
     : 0;
-  spare -= raiders;
+  spare -= merchantRaiders;
+  const raiders = fishingRaiders + merchantRaiders;
   const carriers = canFly && total >= 5 ? Math.min(MAX_CARRIERS, spare) : 0;
   spare -= carriers;
 
@@ -604,6 +643,7 @@ export function navalDoctrine(input: NavalDoctrineInput): NavalDoctrineResult {
   const wantRaiders = mix.raiders;
   const wantCarriers = mix.carriers;
 
+  const fishingRaid = input.fishingRaidClusters?.[0] ?? null;
   let choice: AvailableShip | null = null;
   let reason: string;
   if (!input.bestAvailableShip) {
@@ -628,6 +668,21 @@ export function navalDoctrine(input: NavalDoctrineInput): NavalDoctrineResult {
     reason = choice
       ? `needs ${wantTransports} transport${wantTransports === 1 ? '' : 's'}, has ${input.ownTransports}`
       : `sealift wanted (${wantTransports}) but unaffordable`;
+  } else if (fishingRaid && (input.ownFishingRaiders ?? 0) < 1) {
+    // Dedicated anti-fishing raid. Once the sealift exists, a dense enemy
+    // fishing fleet gets ONE frigate-class hunter before more battle line: the
+    // boats cannot fight back, and the raid keeps paying for itself. Owning one
+    // raider satisfies the branch — a station is re-tasked to it, not given a
+    // second hull to babysit.
+    const options = (input.warshipOptions ?? []).filter((s) => s.cost > 0 && isFishingRaiderHull(s.type));
+    const afford = (ship: AvailableShip): boolean =>
+      navalShipBudgetFor(ship, input.treasury, input.incomePerTurn, input.upkeepPerTurn, input.reservePerTurn) >= 1;
+    choice = pickFishingRaider(options, afford);
+    reason = choice
+      ? `fishing raid: ${fishingRaid.fisherBoats} enemy fisher boats in a ${FISHING_RAID_WINDOW}×${FISHING_RAID_WINDOW} area — building ${choice.type}`
+      : (options.length > 0
+        ? 'fishing raid wanted but no raider hull is affordable'
+        : 'fishing raid wanted but no frigate-class hull is available');
   } else if (input.ownWarships < wantWarships) {
     // Fleet composition, not "strongest affordable". Building the strongest hull
     // every time produced a fleet of one type: a civ that needed a scout got
@@ -678,6 +733,7 @@ export function navalDoctrine(input: NavalDoctrineInput): NavalDoctrineResult {
     wantRaiders,
     wantCarriers,
     mix,
+    fishingRaid,
     budget,
     cheapBudget,
     pressure,
@@ -748,6 +804,174 @@ export function isSealiftHull(
   const capacity = props?.transportCapacity ?? 0;
   if (capacity <= 0) return false;
   return String(type ?? '').trim().toLowerCase() !== 'submarine';
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Anti-fishing raid: density scan, hull choice and recurring station
+// ──────────────────────────────────────────────────────────────────────────
+
+/** Side of the square the AI scans for a fishing fleet worth raiding. */
+export const FISHING_RAID_WINDOW = 10;
+/** Strictly more than one boat: a lone fisherman is not a fleet. */
+export const MIN_FISHER_BOATS_FOR_RAID = 2;
+
+/**
+ * Hulls whose escort would make a fishing bay a bad place for a lone frigate.
+ *
+ * Attack alone is not enough: a carrier's attack is 1 but its air arm and 12
+ * defence make it a capital ship, not a minor escort. The explicit set is
+ * backed by an attack floor so a modded hull with heavy guns is also major.
+ */
+const MAJOR_WARSHIP_TYPES = new Set([
+  'ironclad', 'destroyer', 'cruiser', 'battleship', 'submarine', 'carrier',
+]);
+const MAJOR_WARSHIP_ATTACK = 6;
+
+export function isMajorWarshipHull(type: string, attack = 0): boolean {
+  const key = String(type ?? '').trim().toLowerCase();
+  return MAJOR_WARSHIP_TYPES.has(key) || attack >= MAJOR_WARSHIP_ATTACK;
+}
+
+/** One enemy fishing boat the AI has seen, in map coordinates. */
+export interface FishingBoatSighting {
+  col: number;
+  row: number;
+  civId: number;
+  id?: string;
+}
+
+/** One hostile warship in the same water, used as the "only minor ships" gate. */
+export interface NavalEscortSighting {
+  col: number;
+  row: number;
+  civId: number;
+  type: string;
+  attack?: number;
+}
+
+/**
+ * A fishing fleet concentrated enough to send a raider after.
+ *
+ * `col`/`row` are the top-left corner of the winning 10x10 window;
+ * `centerCol`/`centerRow` are the tile a station should watch. Counts are
+ * reported for the log/UI, not as a build quota — a fleet gets ONE hunter.
+ */
+export interface FishingRaidCluster {
+  col: number;
+  row: number;
+  centerCol: number;
+  centerRow: number;
+  enemyCivId: number;
+  fisherBoats: number;
+  minorWarships: number;
+}
+
+/**
+ * Find hostile fishing fleets of more than one boat inside any 10x10 window
+ * that contains no major warship.
+ *
+ * Pure: the caller supplies the sightings (AIManager reads its own units) and
+ * the result is plain data, so the density rule is testable without an engine.
+ * Candidate windows are anchored on boats AND on the corners of boat pairs —
+ * anchoring on a boat alone misses a bay whose top-left tile is empty. Windows
+ * are counted inclusively over 10 columns and 10 rows, de-duplicated by civ,
+ * and returned densest first. A major warship anywhere in the window vetoes
+ * the raid: sending a frigate into an ironclad's bay is a donation, not a raid.
+ */
+export function scanFishingRaidClusters(
+  fisherBoats: readonly FishingBoatSighting[],
+  enemyWarships: readonly NavalEscortSighting[] = [],
+): FishingRaidCluster[] {
+  const byCiv = new Map<number, FishingBoatSighting[]>();
+  for (const boat of fisherBoats) {
+    if (!Number.isFinite(boat.col) || !Number.isFinite(boat.row)) continue;
+    const list = byCiv.get(boat.civId) ?? [];
+    list.push(boat);
+    byCiv.set(boat.civId, list);
+  }
+
+  const found: FishingRaidCluster[] = [];
+  for (const [enemyCivId, boats] of byCiv) {
+    const anchors = new Map<string, { col: number; row: number }>();
+    for (const boat of boats) {
+      anchors.set(`${boat.col},${boat.row}`, { col: boat.col, row: boat.row });
+      for (const other of boats) {
+        if (other === boat) continue;
+        if (Math.abs(other.col - boat.col) >= FISHING_RAID_WINDOW
+          || Math.abs(other.row - boat.row) >= FISHING_RAID_WINDOW) continue;
+        const col = Math.min(boat.col, other.col);
+        const row = Math.min(boat.row, other.row);
+        anchors.set(`${col},${row}`, { col, row });
+      }
+    }
+
+    for (const anchor of anchors.values()) {
+      const inWindow = (t: { col: number; row: number }): boolean =>
+        t.col >= anchor.col && t.col < anchor.col + FISHING_RAID_WINDOW
+        && t.row >= anchor.row && t.row < anchor.row + FISHING_RAID_WINDOW;
+      const boatsHere = boats.filter(inWindow);
+      if (boatsHere.length < MIN_FISHER_BOATS_FOR_RAID) continue;
+      const warshipsHere = enemyWarships.filter(inWindow);
+      if (warshipsHere.some((w) => isMajorWarshipHull(w.type, w.attack))) continue;
+      found.push({
+        col: anchor.col,
+        row: anchor.row,
+        centerCol: anchor.col + Math.floor((FISHING_RAID_WINDOW - 1) / 2),
+        centerRow: anchor.row + Math.floor((FISHING_RAID_WINDOW - 1) / 2),
+        enemyCivId,
+        fisherBoats: boatsHere.length,
+        minorWarships: warshipsHere.length,
+      });
+    }
+  }
+
+  found.sort((a, b) => b.fisherBoats - a.fisherBoats
+    || a.enemyCivId - b.enemyCivId || a.col - b.col || a.row - b.row);
+  // Several anchors can describe the same bay. Keep the densest window and
+  // drop every other window that overlaps it for the same civ.
+  const kept: FishingRaidCluster[] = [];
+  for (const cluster of found) {
+    const overlap = kept.some((k) => k.enemyCivId === cluster.enemyCivId
+      && Math.abs(k.col - cluster.col) < FISHING_RAID_WINDOW
+      && Math.abs(k.row - cluster.row) < FISHING_RAID_WINDOW);
+    if (!overlap) kept.push(cluster);
+  }
+  return kept;
+}
+
+/**
+ * Hulls fit to hunt an undefended fishing fleet. Frigate and up; a galleon is
+ * accepted for modded/incoming unit tables even though this game has none.
+ * Sails, triremes and caravels are deliberately excluded — they are the very
+ * "minor warships" the raid is allowed to attack, not the hunter.
+ */
+const FISHING_RAIDER_TYPES = new Set([
+  'frigate', 'galleon', 'ironclad', 'destroyer', 'cruiser', 'battleship', 'carrier',
+]);
+const RAIDER_PREFERENCE: Readonly<Record<string, number>> = {
+  destroyer: 6,
+  cruiser: 5,
+  battleship: 5,
+  ironclad: 4,
+  frigate: 3,
+  galleon: 3,
+  carrier: 2,
+};
+
+export function isFishingRaiderHull(type: string): boolean {
+  return FISHING_RAIDER_TYPES.has(String(type ?? '').trim().toLowerCase());
+}
+
+/** The best frigate-class hull the civ can actually build and feed, if any. */
+export function pickFishingRaider(
+  options: readonly AvailableShip[],
+  afford: (ship: AvailableShip) => boolean = () => true,
+): AvailableShip | null {
+  const usable = options.filter((s) => s.cost > 0 && isFishingRaiderHull(s.type) && afford(s));
+  if (usable.length === 0) return null;
+  return [...usable].sort((a, b) =>
+    (RAIDER_PREFERENCE[b.type.toLowerCase()] ?? 0) - (RAIDER_PREFERENCE[a.type.toLowerCase()] ?? 0)
+    || b.attack - a.attack || a.cost - b.cost)[0];
 }
 
 export type NavalTargetClass =

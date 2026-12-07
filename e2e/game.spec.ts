@@ -581,6 +581,19 @@ async function dismissBlockingDialogs(page: Page): Promise<void> {
 
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
+    // City chronicle ("Washington is founded", city taken/razed, ...):
+    // a CityEventModal not covered by BLOCKING_DIALOGS; dismiss it
+    // without changing game state via its Close button.
+    const cityEvent = page.locator('.city-event-modal');
+    if (await cityEvent.isVisible({ timeout: 500 }).catch(() => false)) {
+      try {
+        await cityEvent.locator('.gm-close').click({ timeout: 3_000, force: true });
+      } catch {
+        /* re-rendered mid-click — retry on the next loop iteration */
+      }
+      await page.waitForTimeout(500);
+      continue;
+    }
     const open = await visibleDialog(1_500);
     if (open) {
       // The dialog can re-render mid-click (Bootstrap fade + queue updates),

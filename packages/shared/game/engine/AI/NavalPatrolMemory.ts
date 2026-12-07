@@ -45,6 +45,8 @@
  * keyed by civ id, because every record here is civ-relative.
  */
 
+import { FISHING_RAID_WINDOW } from './NavalDoctrine';
+
 /** An enemy hull this civ has seen. */
 export interface NavalContact {
   enemyCivId: number;
@@ -110,6 +112,33 @@ export interface HullIntent {
   turn: number;
 }
 
+/**
+ * A recurring anti-fishing station: a bay the civ keeps under observation.
+ *
+ * One raider is assigned to it. While fisher boats are seen inside the window
+ * the hull hunts them; when the bay is empty it returns to the station water
+ * instead of wandering off, and the station stays open for a few turns so the
+ * next crop of boats is met by the same ship. Opening the same bay again
+ * refreshes it — it never stacks a second hull on one station.
+ */
+export interface FishingRaidStation {
+  /** Stable id: `fish:<enemyCivId>:<col>:<row>` (col/row = window centre). */
+  id: string;
+  /** Centre of the 10x10 window to keep watching. */
+  col: number;
+  row: number;
+  enemyCivId: number;
+  openedTurn: number;
+  /** Last turn an enemy fisher boat was seen here (or a raid was completed). */
+  lastSeenTurn: number;
+  /** Last turn one of our hulls sank a boat here, or null while unproven. */
+  lastRaidTurn: number | null;
+  /** Hull currently assigned to the station, or null while none is afloat. */
+  shipId: string | null;
+  /** Boats sunk here by the assigned hull (diagnostics). */
+  kills: number;
+}
+
 /** Turn-keyed counters, for diagnostics and for the tests that bound growth. */
 export interface NavalMemoryLedger {
   turns: number;
@@ -118,6 +147,7 @@ export interface NavalMemoryLedger {
   dangerZones: number;
   sealifts: number;
   intents: number;
+  raidStations: number;
   /** Records dropped by TTL/cap since construction. */
   pruned: number;
 }
@@ -129,6 +159,7 @@ export interface NavalPatrolMemoryState {
   danger: Array<[number, NavalDangerZone]>;
   sealifts: Array<[string, SealiftRun]>;
   intents: Array<[string, HullIntent]>;
+  raidStations: FishingRaidStation[];
   currentTurn: number;
   pruned: number;
 }
@@ -150,6 +181,10 @@ export interface NavalPatrolMemoryOptions {
   dangerTtlTurns?: number;
   /** Turns after which an unfinished sealift run is considered lost. */
   sealiftTtlTurns?: number;
+  /** Turns a fishing station keeps watching an empty bay (recurring raids). */
+  raidStationTtlTurns?: number;
+  /** Maximum number of fishing stations remembered per civ. */
+  maxRaidStations?: number;
   /** Chebyshev radius within which two sightings merge into one contact. */
   contactMergeRadius?: number;
   /** Default radius of a kill zone. */
@@ -165,6 +200,8 @@ const DEFAULTS = {
   maxSealifts: 8,
   dangerTtlTurns: 20,
   sealiftTtlTurns: 30,
+  raidStationTtlTurns: 16,
+  maxRaidStations: 8,
   contactMergeRadius: 2,
   defaultDangerRadius: 1,
 } as const;
@@ -204,6 +241,9 @@ export class NavalPatrolMemory {
   /** unitId → navigation intent. */
   private readonly intents = new Map<string, HullIntent>();
 
+  /** stationId → fishing bay kept under observation. */
+  private readonly raidStations = new Map<string, FishingRaidStation>();
+
   private currentTurn = 0;
   private pruned = 0;
 
@@ -217,6 +257,8 @@ export class NavalPatrolMemory {
       maxDangerZones: options.maxDangerZones ?? DEFAULTS.maxDangerZones,
       maxSealifts: options.maxSealifts ?? DEFAULTS.maxSealifts,
       sealiftTtlTurns: options.sealiftTtlTurns ?? DEFAULTS.sealiftTtlTurns,
+      raidStationTtlTurns: options.raidStationTtlTurns ?? DEFAULTS.raidStationTtlTurns,
+      maxRaidStations: options.maxRaidStations ?? DEFAULTS.maxRaidStations,
       contactMergeRadius: options.contactMergeRadius ?? DEFAULTS.contactMergeRadius,
       defaultDangerRadius: options.defaultDangerRadius ?? DEFAULTS.defaultDangerRadius,
     };
@@ -233,6 +275,7 @@ export class NavalPatrolMemory {
     this.expireSweeps(turn);
     this.expireContacts(turn);
     this.expireDanger(turn);
+    this.expireRaidStations(turn);
   }
 
   currentTurnNumber(): number {
@@ -586,6 +629,108 @@ export class NavalPatrolMemory {
     return lost;
   }
 
+  // ── 5. recurring fishing raids ───────────────────────────────────────────
+
+  /**
+   * Open (or refresh) the station watching one fishing bay.
+   *
+   * A second sighting of the SAME bay reuses the station, so a fleet of boats
+   * spawning over several turns never accumulates a hull-hungry set of
+   * overlapping claims. A bay that was forgotten (TTL) gets a fresh station.
+   */
+  openFishingRaidStation(cluster: {
+    centerCol: number;
+    centerRow: number;
+    enemyCivId: number;
+  }, turn: number = this.currentTurn): FishingRaidStation {
+    const near = this.activeFishingRaidStations(turn).find((s) =>
+      s.enemyCivId === cluster.enemyCivId
+      && chebyshev(s.col, s.row, cluster.centerCol, cluster.centerRow) < FISHING_RAID_WINDOW,
+    );
+    if (near) {
+      near.lastSeenTurn = turn;
+      return near;
+    }
+    const id = `fish:${cluster.enemyCivId}:${cluster.centerCol}:${cluster.centerRow}`;
+    const station: FishingRaidStation = {
+      id,
+      col: cluster.centerCol,
+      row: cluster.centerRow,
+      enemyCivId: cluster.enemyCivId,
+      openedTurn: turn,
+      lastSeenTurn: turn,
+      lastRaidTurn: null,
+      shipId: null,
+      kills: 0,
+    };
+    this.raidStations.set(id, station);
+    this.capRaidStations();
+    return station;
+  }
+
+  /** Stations still worth watching (a fresh sighting or kill within the TTL). */
+  activeFishingRaidStations(turn: number = this.currentTurn): readonly FishingRaidStation[] {
+    return [...this.raidStations.values()]
+      .filter((s) => turn - s.lastSeenTurn <= this.options.raidStationTtlTurns)
+      .sort((a, b) => b.lastSeenTurn - a.lastSeenTurn);
+  }
+
+  /** The station this hull is assigned to, if it is still worth watching. */
+  fishingRaidStationForShip(shipId: string, turn: number = this.currentTurn): FishingRaidStation | null {
+    return this.activeFishingRaidStations(turn).find((s) => s.shipId === shipId) ?? null;
+  }
+
+  /** Give a station a hull. A hull can only watch one bay at a time. */
+  assignFishingRaider(stationId: string, shipId: string, turn: number = this.currentTurn): FishingRaidStation | null {
+    const station = this.raidStations.get(stationId);
+    if (!station) return null;
+    if (turn - station.lastSeenTurn > this.options.raidStationTtlTurns) return null;
+    for (const other of this.raidStations.values()) {
+      if (other.id !== stationId && other.shipId === shipId) other.shipId = null;
+    }
+    station.shipId = shipId;
+    return station;
+  }
+
+  /** Release a hull from its station (sunk, reassigned, or no longer fit). */
+  releaseFishingRaider(shipId: string): void {
+    for (const station of this.raidStations.values()) {
+      if (station.shipId === shipId) station.shipId = null;
+    }
+  }
+
+  /** One more boat down: keep the bay open for the next crop of fishermen. */
+  noteFishingRaid(stationId: string, turn: number = this.currentTurn): FishingRaidStation | null {
+    const station = this.raidStations.get(stationId);
+    if (!station) return null;
+    station.kills += 1;
+    station.lastRaidTurn = turn;
+    // A successful raid is evidence the bay is worth watching even if every
+    // surviving boat scattered out of sight this turn.
+    station.lastSeenTurn = turn;
+    return station;
+  }
+
+  /**
+   * Drop stale stations and unassign hulls that are no longer afloat. Called
+   * at the turn boundary with the actual roster so a dead raider does not hold
+   * a station forever.
+   */
+  pruneFishingRaidStations(liveShipIds: Iterable<string>, turn: number = this.currentTurn): number {
+    const live = new Set(liveShipIds);
+    let dropped = 0;
+    for (const [id, station] of [...this.raidStations]) {
+      if (turn - station.lastSeenTurn > this.options.raidStationTtlTurns) {
+        this.raidStations.delete(id);
+        dropped += 1;
+        continue;
+      }
+      if (station.shipId && !live.has(station.shipId)) station.shipId = null;
+    }
+    this.pruned += dropped;
+    return dropped;
+  }
+
   // ── save / load ─────────────────────────────────────────────────────────
 
   /** Plain-JSON snapshot for the game save. */
@@ -604,6 +749,7 @@ export class NavalPatrolMemory {
       intents: [...this.intents.entries()].map(
         ([unitId, intent]) => [unitId, { ...intent }],
       ),
+      raidStations: [...this.raidStations.values()].map((station) => ({ ...station })),
       currentTurn: this.currentTurn,
       pruned: this.pruned,
     };
@@ -616,6 +762,7 @@ export class NavalPatrolMemory {
     this.danger.clear();
     this.sealifts.clear();
     this.intents.clear();
+    this.raidStations.clear();
     this.currentTurn = 0;
     this.pruned = 0;
     if (!state || typeof state !== 'object') return;
@@ -663,6 +810,21 @@ export class NavalPatrolMemory {
         this.intents.set(unitId, { ...intent });
       }
     }
+    if (Array.isArray(state.raidStations)) {
+      for (const station of state.raidStations) {
+        if (!station || typeof station !== 'object') continue;
+        if (typeof station.id !== 'string' || typeof station.col !== 'number'
+          || typeof station.row !== 'number' || typeof station.enemyCivId !== 'number') continue;
+        this.raidStations.set(station.id, {
+          ...station,
+          openedTurn: typeof station.openedTurn === 'number' ? station.openedTurn : this.currentTurn,
+          lastSeenTurn: typeof station.lastSeenTurn === 'number' ? station.lastSeenTurn : this.currentTurn,
+          lastRaidTurn: typeof station.lastRaidTurn === 'number' ? station.lastRaidTurn : null,
+          shipId: typeof station.shipId === 'string' ? station.shipId : null,
+          kills: typeof station.kills === 'number' ? station.kills : 0,
+        });
+      }
+    }
     if (typeof state.currentTurn === 'number' && Number.isFinite(state.currentTurn)) {
       this.currentTurn = state.currentTurn;
     }
@@ -683,6 +845,7 @@ export class NavalPatrolMemory {
       dangerZones: this.danger.size,
       sealifts: this.sealifts.size,
       intents: this.intents.size,
+      raidStations: this.raidStations.size,
       pruned: this.pruned,
     };
   }
@@ -705,6 +868,28 @@ export class NavalPatrolMemory {
       this.pruned += list.length - kept.length;
       if (kept.length === 0) this.contacts.delete(civId);
       else this.contacts.set(civId, kept);
+    }
+  }
+
+  private expireRaidStations(turn: number): void {
+    for (const [id, station] of this.raidStations) {
+      if (turn - station.lastSeenTurn > this.options.raidStationTtlTurns) {
+        this.raidStations.delete(id);
+        this.pruned += 1;
+      }
+    }
+  }
+
+  /** Oldest sighting evicted first; a busy bay is worth more than a quiet one. */
+  private capRaidStations(): void {
+    if (this.raidStations.size <= this.options.maxRaidStations) return;
+    const ordered = [...this.raidStations.entries()].sort(
+      (a, b) => a[1].lastSeenTurn - b[1].lastSeenTurn,
+    );
+    const excess = this.raidStations.size - this.options.maxRaidStations;
+    for (let i = 0; i < excess; i++) {
+      this.raidStations.delete(ordered[i][0]);
+      this.pruned += 1;
     }
   }
 

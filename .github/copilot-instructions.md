@@ -1,3 +1,6 @@
+- Implement from bottom up: Start with the engine, then the UI, implement tasks always fully
+- Tests can be written at any time, but should try to target points where the engine and UI meet (e.g. commands, events, state changes), before writing new test check if a similar test already exists, and if so, reuse it instead of creating a new one, or extending it to cover the new case
+- If tasks where not fully implemented, create or update /TODO/TODO.txt
 - Use specific types: Always define explicit types, interfaces, or generic constraints for all variables, parameters, and return types
 - Avoid `any`: The `any` type is strictly forbidden. If the type is truly uncertain, use `unknown` combined with type narrowing or type guards instead.
 - Put interfaces and types in `packages/shared/types/`, and import them from there

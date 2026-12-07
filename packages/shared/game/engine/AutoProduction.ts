@@ -70,7 +70,12 @@ import {
   type NavalDoctrineResult,
   isWarshipHull,
   isSealiftHull,
+  isFishingRaiderHull,
   classifyWarshipRole,
+  pickFishingRaider,
+  scanFishingRaidClusters,
+  type FishingBoatSighting,
+  type NavalEscortSighting,
 } from './AI/NavalDoctrine';
 import { AI_RESERVE_TURNS } from './AI/AIEconomicManager';
 import { ABSOLUTE_MIN_GOLD } from './EconomicManager';
@@ -3044,6 +3049,20 @@ export class AutoProduction {
     ].filter((s) => s.cost > 0 && canBuildUnit(civ, s.type));
     if (options.length === 0) return decision.cheapestAvailableShip ?? null;
 
+    // Fishing raid is a dedicated hull, not a role at the back of the fleet
+    // queue: once the scan has found a dense, undefended fishing fleet, ONE
+    // frigate-class hunter goes out before another screen or transport. Owning
+    // one is enough — the AIManager station re-tasks the SAME hull when more
+    // boats appear, so this never builds a standing patrol of raiders.
+    const fishingRaid = decision.fishingRaidClusters?.[0];
+    if (fishingRaid && (decision.ownFishingRaiders ?? 0) < 1) {
+      const raider = pickFishingRaider(options);
+      if (raider) {
+        debugLog(`[AutoProduction] Fishing raid: ${raider.type} for ${fishingRaid.fisherBoats} enemy fisher boats at (${fishingRaid.centerCol},${fishingRaid.centerRow})`);
+        return raider;
+      }
+    }
+
     const isTransportHull = (s: AvailableShip): boolean =>
       (s.transportCapacity ?? 0) > 0 && s.type.toLowerCase() !== 'submarine';
     const roleOf = (s: AvailableShip): string =>
@@ -3634,6 +3653,30 @@ export class AutoProduction {
     const fishingGrounds = this.gameEngine.units.filter(
       (u: Unit) => u.civilizationId === civId && !u.isDefeated && u.type === 'fisher_boat',
     ).length;
+    // Anti-fishing raid: the density scan is pure (NavalDoctrine), this is the
+    // engine-facing census. Only hostile boats count — attacking a neutral
+    // fishing fleet would declare a war nobody planned. The same hostility gate
+    // is applied by AIManager when it opens the recurring raid station.
+    const raidBoats: FishingBoatSighting[] = [];
+    const raidEscorts: NavalEscortSighting[] = [];
+    for (const u of enemyNaval) {
+      if (!enemies.has(u.civilizationId)) continue;
+      if (u.type === 'fisher_boat') {
+        raidBoats.push({ col: u.col, row: u.row, civId: u.civilizationId, id: u.id });
+      } else if (isWarship(u) && !isTransport(u)) {
+        raidEscorts.push({
+          col: u.col,
+          row: u.row,
+          civId: u.civilizationId,
+          type: u.type,
+          attack: u.attack ?? UNIT_PROPS[u.type]?.attack ?? 0,
+        });
+      }
+    }
+    const fishingRaidClusters = scanFishingRaidClusters(raidBoats, raidEscorts);
+    const ownFishingRaiders = ownNaval.filter(
+      (u: Unit) => isWarship(u) && isFishingRaiderHull(u.type),
+    ).length;
     // Role splits for fleet-mix (scouts = sail/caravel, heavies = 8+ attack).
     const isScoutHull = (u: Unit): boolean => u.type === 'sail' || u.type === 'caravel';
     const isHeavyHull = (u: Unit): boolean => (u.attack ?? UNIT_PROPS[u.type]?.attack ?? 0) >= 8;
@@ -3687,6 +3730,8 @@ export class AutoProduction {
       needsNavy,
       unexploredWaterShare,
       fishingGrounds,
+      fishingRaidClusters,
+      ownFishingRaiders,
       enemyCoastalCities: this.gameEngine.cities.filter(
         (c: City) => c.civilizationId !== civId
           && enemies.has(c.civilizationId)

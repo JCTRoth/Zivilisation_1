@@ -69,12 +69,17 @@ import {
 import {
   classifyNavalTarget,
   classifyWarshipRole,
+  FISHING_RAID_WINDOW,
+  isFishingRaiderHull,
   isSealiftHull,
   isWarshipHull,
+  scanFishingRaidClusters,
   scoreColonyIsland,
   scoreGuardTile,
   scoreLandingSite,
   scoreNavalTarget,
+  type FishingBoatSighting,
+  type NavalEscortSighting,
   type NavalTargetClass,
 } from './NavalDoctrine';
 import { NavalPatrolMemory, type NavalPatrolMemoryState } from './NavalPatrolMemory';
@@ -490,6 +495,8 @@ export class AIManager {
       (u: Unit) => u.civilizationId === civId && !u.isDefeated && this.isNavalUnitType(String(u.type ?? '')),
     );
     memory.recordTurn(round);
+    // A sunken raider must not keep a fishing bay reserved forever.
+    memory.pruneFishingRaidStations(hulls.map((u) => u.id), round);
     const lost = memory.reconcileHulls(hulls, round);
     for (const unitId of lost) {
       const civ = this.gameEngine.civilizations[civId];
@@ -1955,6 +1962,7 @@ export class AIManager {
           debugLog(`[AI] Unit ${unit.id} attacks stacked enemy ${stackedEnemy.type} on the same tile`);
           this.gameEngine.log('ai', `Attack — ${civ.name} ${unit.type}(${unit.id}) attacks enemy ${stackedEnemy.type} at (${unit.col},${unit.row})`, { civilizationId, action: 'attack', unitId: unit.id, unitType: unit.type, targetType: stackedEnemy.type, targetCol: unit.col, targetRow: unit.row });
           this.gameEngine.combatUnit(unit, stackedEnemy);
+          this.noteFishingRaidKill(unit, stackedEnemy);
           if (!this.gameEngine.units.includes(unit)) break; // attacker fell
           break; // combatUnit zeroes the attacker's moves
         }
@@ -2225,6 +2233,7 @@ export class AIManager {
               debugLog(`[AI] Unit ${unit.id} attacks adjacent enemy ${fullEnemy.type} at (${fullEnemy.col},${fullEnemy.row})`);
               this.gameEngine.log('ai', `Attack — ${civ.name} ${unit.type}(${unit.id}) attacks adjacent ${fullEnemy.type} at (${fullEnemy.col},${fullEnemy.row})`, { civilizationId, action: 'attack', unitId: unit.id, unitType: unit.type, targetType: fullEnemy.type, targetCol: fullEnemy.col, targetRow: fullEnemy.row });
               this.gameEngine.combatUnit(unit, fullEnemy);
+              this.noteFishingRaidKill(unit, fullEnemy);
               if (!this.gameEngine.units.includes(unit)) break; // unit defeated
               break; // combatUnit zeroes moves
             } else {
@@ -2281,6 +2290,7 @@ export class AIManager {
             // even into heavy terrain (cost > remaining points).
             if (this.gameEngine.canUnitAffordMove(unit, attackCost)) {
               this.gameEngine.combatUnit(unit, targetUnit);
+              this.noteFishingRaidKill(unit, targetUnit);
             } else {
              debugLog(`[AI] Not enough moves for attack (${unit.movesRemaining} < ${attackCost}), skipping`);
               this.gameEngine.log('ai', `Attack blocked — ${civ.name} ${unit.type}(${unit.id})`, { civilizationId, action: 'skip', unitId: unit.id, unitType: unit.type, reason: 'insufficient_moves' });
@@ -5249,6 +5259,34 @@ export class AIManager {
         if (home) return home;
       }
     } catch { /* damage check is advisory */ }
+
+    // A hull assigned to a fishing station hunts that bay first, and RETURNS
+    // to it when the boats are briefly gone — a station is a standing raid, not
+    // a one-off kill. Live fisher boats inside the 10x10 window outrank every
+    // other target (they are the reason this ship was built); an empty bay is
+    // watched for the next crop until the station's TTL expires.
+    try {
+      const round = this.gameEngine.roundManager?.getRoundNumber?.() ?? 0;
+      const station = this.navalMemoryFor(ownCivId).fishingRaidStationForShip(unit.id, round);
+      if (station) {
+        const anchorCol = station.col - Math.floor((FISHING_RAID_WINDOW - 1) / 2);
+        const anchorRow = station.row - Math.floor((FISHING_RAID_WINDOW - 1) / 2);
+        const inBay = (c: number, r: number): boolean =>
+          c >= anchorCol && c < anchorCol + FISHING_RAID_WINDOW
+          && r >= anchorRow && r < anchorRow + FISHING_RAID_WINDOW;
+        const prey = this.gameEngine.units
+          .filter((u: Unit) => !u.isDefeated && u.type === 'fisher_boat'
+            && this.isHostileTo(ownCivId, u.civilizationId) && inBay(u.col, u.row))
+          .sort((a: Unit, b: Unit) =>
+            grid.chebyshevDistance(unit.col, unit.row, a.col, a.row)
+            - grid.chebyshevDistance(unit.col, unit.row, b.col, b.row));
+        const aim = prey.length > 0
+          ? this.navigableWaterAt(prey[0].col, prey[0].row)
+          : this.navigableWaterAt(station.col, station.row);
+        if (aim && this.navalReachable(unit, aim)) return aim;
+      }
+    } catch { /* station targeting is advisory, hunting continues below */ }
+
     let best: { col: number; row: number } | null = null;
     // Every candidate is scored and kept, then the BEST REACHABLE one is taken.
     // Scoring and reachability have to be two steps: a hull can only be asked
@@ -9861,6 +9899,113 @@ export class AIManager {
     });
   }
 
+  /** Record a sunk fisher boat against the assailant's raid station. */
+  private noteFishingRaidKill(attacker: Unit, victim: Unit): void {
+    if (victim?.type !== 'fisher_boat' || this.gameEngine.units.includes(victim)) return;
+    try {
+      const memory = this.navalMemoryFor(attacker.civilizationId);
+      const station = memory.fishingRaidStationForShip(attacker.id);
+      if (!station) return;
+      memory.noteFishingRaid(station.id);
+      this.gameEngine.log?.('ai', `Fishing raid — ${attacker.type} sank a fisher boat at (${victim.col},${victim.row})`, {
+        civilizationId: attacker.civilizationId,
+        action: 'fishing_raid_kill',
+        unitId: attacker.id,
+        unitType: attacker.type,
+        targetId: victim.id,
+        col: victim.col,
+        row: victim.row,
+      });
+    } catch { /* kill bookkeeping is advisory */ }
+  }
+
+  /**
+   * Anti-fishing raid stations: turn a spotted fishing FLEET into a standing
+   * mission.
+   *
+   * The density scan itself lives in `NavalDoctrine` (pure, unit-testable);
+   * this is its engine-facing half. It reads only hostile hulls we can see,
+   * asks the scan for 10x10 bays with >1 fisher boat and no major escort, and
+   * opens one persistent station per bay in the civ's naval memory. A suitable
+   * frigate-class hull already afloat is assigned to it; if none exists the
+   * doctrine's build trigger orders one (see `AutoProduction.pickNavalHull`).
+   *
+   * Cheap and idempotent: repeating a sighting refreshes the station instead
+   * of opening another, and assigning a hull to a new station releases it
+   * from the old one. Never blocks the turn.
+   */
+  private updateFishingRaidStations(civId: number, storage?: PlayerTurnStorage): void {
+    try {
+      const boats: FishingBoatSighting[] = [];
+      const warships: NavalEscortSighting[] = [];
+      for (const u of this.gameEngine.units) {
+        if (u.isDefeated || u.civilizationId === civId) continue;
+        if (!this.isHostileTo(civId, u.civilizationId)) continue;
+        if (u.type === 'fisher_boat') {
+          boats.push({ col: u.col, row: u.row, civId: u.civilizationId, id: u.id });
+        } else if (this.isNavalUnitType(u.type) && (u.attack ?? UNIT_PROPS[u.type]?.attack ?? 0) > 0) {
+          warships.push({
+            col: u.col,
+            row: u.row,
+            civId: u.civilizationId,
+            type: u.type,
+            attack: u.attack ?? UNIT_PROPS[u.type]?.attack ?? 0,
+          });
+        }
+      }
+      const clusters = scanFishingRaidClusters(boats, warships);
+      if (clusters.length === 0) return;
+      const cluster = clusters[0];
+      const round = this.gameEngine.roundManager?.getRoundNumber?.() ?? 0;
+      const memory = this.navalMemoryFor(civId);
+      const station = memory.openFishingRaidStation(cluster, round);
+
+      // A hull already watching this bay keeps it — the point of a station is
+      // that the SAME ship comes back when the boats spawn again.
+      if (station.shipId) {
+        const current = this.gameEngine.units.find(
+          (u: Unit) => u.id === station.shipId && u.civilizationId === civId && !u.isDefeated,
+        );
+        if (current && isFishingRaiderHull(current.type)) return;
+        memory.releaseFishingRaider(station.shipId);
+      }
+      const claimed = new Set(
+        memory.activeFishingRaidStations(round).map((s) => s.shipId).filter((id): id is string => !!id),
+      );
+      const invasion = this.getInvasionMission(storage);
+      const nuke = this.getNukeMission(storage);
+      const colony = this.getColonyMissions(storage);
+      const escorts = new Set<string>();
+      try {
+        const fleets = (storage?.turnData as Record<string, unknown> | undefined)?.navalFleets as
+          | Array<{ shipIds: string[]; mission: string }> | undefined;
+        for (const fleet of fleets ?? []) {
+          if (fleet.mission === 'escort') for (const id of fleet.shipIds) escorts.add(id);
+        }
+      } catch { /* fleet grouping is advisory */ }
+      const raider = this.gameEngine.units.find((u: Unit) =>
+        u.civilizationId === civId && !u.isDefeated && !u.embarkedOn
+        && isFishingRaiderHull(u.type)
+        && (u.attack ?? UNIT_PROPS[u.type]?.attack ?? 0) > 0
+        && !claimed.has(u.id) && !escorts.has(u.id)
+        && u.id !== invasion?.ferryId && u.id !== nuke?.subId
+        && !colony.some((m) => m.ferryId === u.id),
+      );
+      if (!raider) return;
+      if (!memory.assignFishingRaider(station.id, raider.id, round)) return;
+      this.gameEngine.log?.('ai', `Fishing raid — ${raider.type} assigned to a bay with ${cluster.fisherBoats} enemy fisher boats`, {
+        civilizationId: civId,
+        action: 'fishing_raid_station',
+        unitId: raider.id,
+        unitType: raider.type,
+        enemyCivId: cluster.enemyCivId,
+        fisherBoats: cluster.fisherBoats,
+        col: station.col,
+        row: station.row,
+      });
+    } catch { /* raid stations are advisory, never a reason to lose a turn */ }
+  }
+
   /**
    * Naval-governor activation: ensure the sea war has a fleet even when no
    * mission, no group and no doctrine choice was preset.
@@ -9875,6 +10020,9 @@ export class AIManager {
     if (!storage) return;
     try {
       const civId = civ.id;
+      // Fishing raids first: a dense enemy fishing fleet claims a frigate before
+      // the generic activation logic forms escort groups with it.
+      this.updateFishingRaidStations(civId, storage);
       const isTransport = (u: Unit): boolean => isSealiftHull(u.type, UNIT_PROPS[u.type]);
       const isWarship = (u: Unit): boolean =>
         isWarshipHull(UNIT_PROPS[u.type], u.type) && (u.attack ?? UNIT_PROPS[u.type]?.attack ?? 0) > 0.5 && UNIT_PROPS[u.type]?.naval === true;
@@ -9970,9 +10118,17 @@ export class AIManager {
             }
           } catch { /* stub */ }
         }
+        // Hulls on a fishing raid are not escort material: screening a ferry
+        // would pull them off the bay the station was opened to watch, and the
+        // escort branch of `chooseWarshipTarget` outranks ordinary hunting.
+        const raidRound = this.gameEngine.roundManager?.getRoundNumber?.() ?? 0;
+        const raiders = new Set(
+          this.navalMemoryFor(civId).activeFishingRaidStations(raidRound)
+            .map((s) => s.shipId).filter((id): id is string => !!id),
+        );
         const escortPairs = AICoordinator.assignNavalEscorts({
           transportIds: ownTransports.map((u) => u.id),
-          warshipIds: ownWarships.map((u) => u.id),
+          warshipIds: ownWarships.filter((u) => !raiders.has(u.id)).map((u) => u.id),
         });
         const existing = (storage.turnData as Record<string, unknown>).navalFleets as
           | import('./AICoordinator').NavalFleetGroup[] | undefined;

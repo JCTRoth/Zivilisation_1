@@ -47,7 +47,7 @@ port, tick timers and command layer are DONE. Remaining:
   real `GAME_SERVER_SECRET` for any real deployment.
 
 ### 5. Anti-fishing-boat raider mission
-If the AI spots >3 enemy fishing boats (and only minor warships) in a 10x10
+If the AI spots >1 enemy fishing boats (and only minor warships) in a 10x10
 area it should build/send a frigate/galleon/ironclad/destroyer/carrier to
 destroy them and return regularly to destroy more. Only a target-class
 preference exists today (NavalDoctrine.ts, AIManager.ts) —
