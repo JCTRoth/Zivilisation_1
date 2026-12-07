@@ -46,24 +46,17 @@ port, tick timers and command layer are DONE. Remaining:
   passes `secret = process.env.GAME_SERVER_SECRET ?? 'dev-secret'`. Require a
   real `GAME_SERVER_SECRET` for any real deployment.
 
-### 5. Anti-fishing-boat raider mission
-If the AI spots >1 enemy fishing boats (and only minor warships) in a 10x10
-area it should build/send a frigate/galleon/ironclad/destroyer/carrier to
-destroy them and return regularly to destroy more. Only a target-class
-preference exists today (NavalDoctrine.ts, AIManager.ts) —
-no density scan, no build trigger, no recurring raid station.
-
-### 6. Multi-Group Offensives — pincer / >2 fronts
+### 5. Multi-Group Offensives — pincer / >2 fronts
 Two army groups form and a secondary front now opens automatically
 (AIManager.ts, MAX_SECONDARY_FRONTS = 2), but there is no
 pincer/encirclement scripting and no third group.
 
-### 7. AI subsystem overhaul loop (next modules)
+### 6. AI subsystem overhaul loop (next modules)
 Run the same 3-phase framework (TODO/Prompts.txt) against War/Military first, then
 Tech/Research, then Economy/Production. Settler Governor and Naval
 are DONE.
 
-### 8. Land transportation units
+### 7. Land transportation units
 No land transport unit exists (canLoadFerry hard-requires naval === true,
 GameEngine.ts).
 
@@ -89,7 +82,8 @@ AI strategy:
 * Water-rich map systemic scouting is only half there: scout hulls exist for
   archipelagos but detection is landmass-based, no
   fisher boats are ever used for scouting and no Galleon unit exists.
-* See item 5 for the fishing-boat raider and item 3 for the hut-grant cap gaps.
+* See `TOBECHECKED.txt` item 5 for the fishing-boat raider and item 3 above for
+  the hut-grant cap gaps.
 
 UI:
 - improve building stuff ui in cities — a full Buildings tab exists

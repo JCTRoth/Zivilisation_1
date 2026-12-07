@@ -1,4 +1,18 @@
 Verification runs still needed (implemented, not yet proven in a game):
+
+### 5. Anti-fishing-boat raider mission
+Implemented: `scanFishingRaidClusters` (NavalDoctrine.ts) finds 10x10 bays
+with >1 enemy fishing boat and no major escort; `AutoProduction.pickNavalHull`
+reserves one frigate-class raider; `AIManager.updateFishingRaidStations` opens
+a recurring station in `NavalPatrolMemory` and assigns a hull that returns to
+the bay when the next boats spawn. Pinned by tests/ai/navalFishingRaid.test.ts.
+
+Verify in a live AI-vs-AI run: a civ at war with a fishing fleet
+- detects the bay and assigns a frigate/galleon/ironclad/destroyer/carrier,
+- sinks boats and returns to the same station when they respawn,
+- does not stockpile multiple raiders for one bay,
+- releases the station after its TTL once the fishing fleet disappears.
+
 * Verify war commitment in a fresh AI-vs-AI run: with garrisons now able to
   mobilise, war declarations gated on a reachable target, and the unit cap
   taking the most conservative estimate, do wars produce sustained offensives

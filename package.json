@@ -11,6 +11,7 @@
     "dev": "vite",
     "dev:server": "tsx packages/server/src/main.ts",
     "dev:local": "node scripts/dev-local.mjs",
+    "dev:debug": "node scripts/dev-debug.mjs",
     "start:server": "npm run dev:server",
     "db:up": "docker compose up -d postgres",
     "db:down": "docker compose stop postgres",
