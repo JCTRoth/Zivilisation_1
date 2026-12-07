@@ -512,10 +512,15 @@ export function fleetMix(
   // on the battle line: a frigate that eats a fishing bay is worth more than a
   // second screen at home. When the reserved share is empty the hull comes out
   // of the core, so even a one-hull fleet can answer a raid. Never reserve a
-  // slot the tech cannot fill (a civ with only sails gets a sail, not a gap).
+  // slot the civ cannot fill: no raider tech (a civ with only sails gets a
+  // sail, not a gap) AND no raider the treasury can actually field. The old
+  // availability-only test reserved a raider slot for a hull the doctrine had
+  // already declined as unaffordable, which cost the fleet a screen and made
+  // the reason report a raider gap nothing could fill.
   const fishingRaid = input.fishingRaidClusters?.[0];
   const canRaidFishing = (input.warshipOptions ?? []).some(
-    (s) => s.cost > 0 && isFishingRaiderHull(s.type),
+    (s) => s.cost > 0 && isFishingRaiderHull(s.type)
+      && navalShipBudgetFor(s, input.treasury, input.incomePerTurn, input.upkeepPerTurn, input.reservePerTurn) >= 1,
   );
   const fishingRaiders = fishingRaid && canRaidFishing ? 1 : 0;
   spare = fishingRaiders > spare ? 0 : spare - fishingRaiders;

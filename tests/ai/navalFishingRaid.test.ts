@@ -266,6 +266,27 @@ describe('fishing raider hull choice and build trigger', () => {
     expect(tooDear.reason).toMatch(/no raider hull affordable/);
   });
 
+  it('does not reserve a raider slot for a raider the civ cannot afford', () => {
+    const cluster = {
+      col: 2, row: 2, centerCol: 6, centerRow: 6, enemyCivId: 1, fisherBoats: 2, minorWarships: 0,
+    };
+    const poor = {
+      warshipOptions: [SAIL_SHIP, DESTROYER_SHIP],
+      // Destroyer: surplus 5 at upkeep 4 is sustainable, but 100 gold cannot
+      // buy one; the sail can be bought and fed.
+      treasury: 100, incomePerTurn: 12, upkeepPerTurn: 5, reservePerTurn: 2,
+    };
+    const plain = fleetMix(4, doctrineInput(poor));
+    const raiding = fleetMix(4, doctrineInput({ ...poor, fishingRaidClusters: [cluster] }));
+    // The raid is unaffordable, so the mix must not carry a phantom raider gap.
+    expect(raiding.raiders).toBe(plain.raiders);
+    expect(raiding.screens).toBe(plain.screens);
+
+    // When the raider IS affordable the reservation still happens.
+    const rich = fleetMix(4, doctrineInput({ fishingRaidClusters: [cluster] }));
+    expect(rich.raiders).toBe(fleetMix(4, doctrineInput()).raiders + 1);
+  });
+
   it('production does not force a raider the doctrine did not choose', () => {
     const cluster = {
       col: 2, row: 2, centerCol: 6, centerRow: 6, enemyCivId: 1, fisherBoats: 2, minorWarships: 0,
