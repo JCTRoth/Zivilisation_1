@@ -272,7 +272,7 @@ describe('recurring fishing raid station', () => {
   }
 
   it('opens one station, assigns a frigate and hunts the bay', () => {
-    const { engine, manager, storage, frigate, fisherA } = raidSetup();
+    const { manager, storage, frigate, fisherA } = raidSetup();
     manager.updateFishingRaidStations(0, storage);
     const memory = manager.navalMemoryFor(0);
     const stations = memory.activeFishingRaidStations();

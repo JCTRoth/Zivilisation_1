@@ -3660,7 +3660,9 @@ export class AutoProduction {
     const raidBoats: FishingBoatSighting[] = [];
     const raidEscorts: NavalEscortSighting[] = [];
     for (const u of enemyNaval) {
-      if (!enemies.has(u.civilizationId)) continue;
+      // Barbarians are always hostile to every civ (the same rule AIManager's
+      // `isHostileTo` uses when it opens the station) even with no diplomacy.
+      if (!enemies.has(u.civilizationId) && u.civilizationId !== BARBARIAN_CIV_ID) continue;
       if (u.type === 'fisher_boat') {
         raidBoats.push({ col: u.col, row: u.row, civId: u.civilizationId, id: u.id });
       } else if (isWarship(u) && !isTransport(u)) {

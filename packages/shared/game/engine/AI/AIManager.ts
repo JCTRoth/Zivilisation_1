@@ -4841,10 +4841,12 @@ export class AIManager {
 
   /**
    * A naval unit's target, in priority order:
-   *   1. the nearest enemy ship of a civ we are at war with (sea control),
-   *   2. a water tile next to a known enemy city we are at war with
+   *   1. a fishing bay for a hull assigned to a raid station (and its
+   *      fisher boats while they are in sight),
+   *   2. the nearest enemy ship of a civ we are at war with (sea control),
+   *   3. a water tile next to a known enemy city we are at war with
    *      (blockade / escort the invasion),
-   *   3. unexplored open water, then any nearby water (patrol/exploration).
+   *   4. unexplored open water, then any nearby water (patrol/exploration).
    *
    * Every branch is gated on `isHostileTo`: without that gate a Ferry sailed
    * to the nearest foreign hull and attacked it, and `combatUnit` auto-declares
