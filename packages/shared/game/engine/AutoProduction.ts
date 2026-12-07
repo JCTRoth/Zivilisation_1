@@ -72,7 +72,6 @@ import {
   isSealiftHull,
   isFishingRaiderHull,
   classifyWarshipRole,
-  pickFishingRaider,
   scanFishingRaidClusters,
   type FishingBoatSighting,
   type NavalEscortSighting,
@@ -3055,12 +3054,14 @@ export class AutoProduction {
     // one is enough — the AIManager station re-tasks the SAME hull when more
     // boats appear, so this never builds a standing patrol of raiders.
     const fishingRaid = decision.fishingRaidClusters?.[0];
-    if (fishingRaid && (decision.ownFishingRaiders ?? 0) < 1) {
-      const raider = pickFishingRaider(options);
-      if (raider) {
-        debugLog(`[AutoProduction] Fishing raid: ${raider.type} for ${fishingRaid.fisherBoats} enemy fisher boats at (${fishingRaid.centerCol},${fishingRaid.centerRow})`);
-        return raider;
-      }
+    // Follow the doctrine's own choice, not a fresh "best raider" pick: the
+    // doctrine has already applied the affordability test. Choosing again here
+    // could queue an unaffordable destroyer while the verdict asked for a sail.
+    if (fishingRaid && (decision.ownFishingRaiders ?? 0) < 1
+      && decision.choice && isFishingRaiderHull(decision.choice.type)) {
+      const raider = decision.choice;
+      debugLog(`[AutoProduction] Fishing raid: ${raider.type} for ${fishingRaid.fisherBoats} enemy fisher boats at (${fishingRaid.centerCol},${fishingRaid.centerRow})`);
+      return raider;
     }
 
     const isTransportHull = (s: AvailableShip): boolean =>

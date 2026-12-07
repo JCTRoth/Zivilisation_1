@@ -4884,9 +4884,16 @@ export class AIManager {
     const memory = this.navalMemoryFor(unit.civilizationId);
     const dist = grid.squareDistance(unit.col, unit.row, target.col, target.row);
     const previous = memory.intentFor(unit.id);
+    // Holding station over an empty fishing bay is intentional, not a stalled
+    // approach. Without this exemption the stall detector fires after two
+    // turns and `retargetStalledHull` sails the raider 12+ tiles away, so it is
+    // nowhere near the bay when the next crop of fisher boats appears.
+    const station = memory.fishingRaidStationForShip(unit.id);
+    const stationWater = station ? this.navigableWaterAt(station.col, station.row) : null;
+    const loitering = !!stationWater && stationWater.col === target.col && stationWater.row === target.row;
     let stalled = 0;
     if (previous && previous.col === target.col && previous.row === target.row) {
-      stalled = dist < previous.dist ? 0 : previous.stalled + 1;
+      stalled = loitering || dist < previous.dist ? 0 : previous.stalled + 1;
     }
     // The intent — including where the hull was standing and whether it was
     // loaded — used to be written onto `unit._navalIntent`, which put AI
@@ -9903,7 +9910,10 @@ export class AIManager {
 
   /** Record a sunk fisher boat against the assailant's raid station. */
   private noteFishingRaidKill(attacker: Unit, victim: Unit): void {
-    if (victim?.type !== 'fisher_boat' || this.gameEngine.units.includes(victim)) return;
+    // `combatUnit` marks a sunken hull `isDefeated` immediately but leaves it
+    // in `engine.units` until the death animation removes it. Testing array
+    // membership here silently dropped every kill in a real game.
+    if (victim?.type !== 'fisher_boat' || victim.isDefeated !== true) return;
     try {
       const memory = this.navalMemoryFor(attacker.civilizationId);
       const station = memory.fishingRaidStationForShip(attacker.id);

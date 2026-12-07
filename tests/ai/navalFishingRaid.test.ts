@@ -24,6 +24,7 @@ import {
   type NavalDoctrineInput,
 } from '@shared/game/engine/AI/NavalDoctrine';
 import { NavalPatrolMemory } from '@shared/game/engine/AI/NavalPatrolMemory';
+import { AutoProduction } from '@shared/game/engine/AutoProduction';
 import type { Unit } from '@shared/types/game';
 
 const W = 30;
@@ -241,6 +242,58 @@ describe('fishing raider hull choice and build trigger', () => {
     expect(satisfied.choice?.type).not.toBe('frigate');
   });
 
+  it('still builds ordinary warships when no frigate-class hull is available', () => {
+    // A raid sighting must not suppress the whole navy: before Frigate tech
+    // the civ still needs its cheap screen, and `shouldBuildNavy` reads this
+    // very `choice` as its build gate.
+    const cluster = {
+      col: 2, row: 2, centerCol: 6, centerRow: 6, enemyCivId: 1, fisherBoats: 2, minorWarships: 0,
+    };
+    const d = navalDoctrine(doctrineInput({
+      fishingRaidClusters: [cluster], bestAvailableShip: SAIL_SHIP, warshipOptions: [SAIL_SHIP],
+    }));
+    expect(d.choice?.type).toBe('sail');
+    expect(d.reason).toMatch(/fleet pressure/);
+    expect(d.reason).toMatch(/no frigate-class hull available/);
+
+    // Same when a frigate-class hull exists but the economy cannot feed it.
+    const tooDear = navalDoctrine(doctrineInput({
+      fishingRaidClusters: [cluster],
+      warshipOptions: [SAIL_SHIP, DESTROYER_SHIP],
+      treasury: 100, incomePerTurn: 12, upkeepPerTurn: 5, reservePerTurn: 2,
+    }));
+    expect(tooDear.choice).not.toBeNull();
+    expect(tooDear.reason).toMatch(/no raider hull affordable/);
+  });
+
+  it('production does not force a raider the doctrine did not choose', () => {
+    const cluster = {
+      col: 2, row: 2, centerCol: 6, centerRow: 6, enemyCivId: 1, fisherBoats: 2, minorWarships: 0,
+    };
+    const input = doctrineInput({ fishingRaidClusters: [cluster] });
+    // No role shortfall, and the verdict deliberately chose a cheap hull: the
+    // raid must not override that with its own "best raider" pick (which used
+    // to queue an unaffordable destroyer).
+    const verdict = {
+      ...input,
+      ...navalDoctrine(input),
+      ownTransports: 1,
+      ownWarships: 1,
+      wantWarships: 1,
+      mix: { scouts: 0, screens: 0, heavies: 0, raiders: 0, carriers: 0 },
+      choice: SAIL_SHIP,
+    };
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const production = new AutoProduction({ civilizations: [{
+      id: 0,
+      technologies: new Set(['sailing', 'map_making', 'navigation', 'steel', 'combustion', 'flight']),
+    }] } as never) as any;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const hull = production.pickNavalHull(verdict, { id: 'port', civilizationId: 0 } as any);
+    expect(hull).toBeNull();
+  });
+
   it('adds raid pressure but respects the fleet cap and bankruptcy', () => {
     const cluster = {
       col: 2, row: 2, centerCol: 6, centerRow: 6, enemyCivId: 1, fisherBoats: 2, minorWarships: 0,
@@ -304,6 +357,38 @@ describe('recurring fishing raid station', () => {
     expect(memory.activeFishingRaidStations()).toHaveLength(1);
     expect(memory.activeFishingRaidStations()[0].shipId).toBe(frigate.id);
     expect(manager.chooseNavalTarget(frigate)).toEqual({ col: 5, row: 5 });
+  });
+
+  it('holds station over an empty bay instead of being retargeted as stalled', () => {
+    const { engine, manager, storage, frigate, fisherA, fisherB } = raidSetup();
+    manager.updateFishingRaidStations(0, storage);
+    const memory = manager.navalMemoryFor(0);
+    const station = memory.activeFishingRaidStations()[0];
+    engine.units = engine.units.filter((u: Unit) => u.id !== fisherA.id && u.id !== fisherB.id);
+
+    // More than NAVAL_STALL_TURNS of holding the same water: the generic stall
+    // detector used to fire here and send the hull 12+ tiles away.
+    for (let turn = 0; turn < 5; turn++) {
+      expect(manager.chooseNavalTarget(frigate)).toEqual({ col: station.col, row: station.row });
+    }
+    expect(memory.intentFor(frigate.id)?.stalled).toBe(0);
+  });
+
+  it('counts a sunk boat while the corpse is still in the unit list', () => {
+    const { engine, manager, storage, frigate, fisherA } = raidSetup();
+    manager.updateFishingRaidStations(0, storage);
+    const memory = manager.navalMemoryFor(0);
+    const station = memory.activeFishingRaidStations()[0];
+
+    // combatUnit() marks the victim defeated immediately but defers removal
+    // until the death animation; the AI hook runs in between.
+    manager.noteFishingRaidKill(frigate, fisherA);
+    expect(station.kills).toBe(0);
+    fisherA.isDefeated = true;
+    expect(engine.units).toContain(fisherA);
+    manager.noteFishingRaidKill(frigate, fisherA);
+    expect(station.kills).toBe(1);
+    expect(station.lastRaidTurn).not.toBeNull();
   });
 
   it('forgets a bay after the TTL so the hull goes back to normal hunting', () => {

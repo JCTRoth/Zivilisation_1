@@ -644,6 +644,27 @@ export function navalDoctrine(input: NavalDoctrineInput): NavalDoctrineResult {
   const wantCarriers = mix.carriers;
 
   const fishingRaid = input.fishingRaidClusters?.[0] ?? null;
+  // Pick the raider BEFORE the branch chain. A detected fishing fleet must not
+  // suppress ordinary naval production when the tech gives no frigate-class
+  // hull (or none the treasury can feed): the normal fleet branch still has to
+  // run and buy whatever screen the civ CAN field.
+  const fishingRaidWanted = !!fishingRaid && (input.ownFishingRaiders ?? 0) < 1;
+  const fishingOptions = fishingRaidWanted
+    ? (input.warshipOptions ?? []).filter((s) => s.cost > 0 && isFishingRaiderHull(s.type))
+    : [];
+  const fishingRaiderChoice = fishingRaidWanted
+    ? pickFishingRaider(
+      fishingOptions,
+      (ship) => navalShipBudgetFor(
+        ship, input.treasury, input.incomePerTurn, input.upkeepPerTurn, input.reservePerTurn,
+      ) >= 1,
+    )
+    : null;
+  const fishingRaidGap = fishingRaidWanted && !fishingRaiderChoice
+    ? (fishingOptions.length > 0
+      ? 'fishing raid unmet: no raider hull affordable'
+      : 'fishing raid unmet: no frigate-class hull available')
+    : '';
   let choice: AvailableShip | null = null;
   let reason: string;
   if (!input.bestAvailableShip) {
@@ -668,21 +689,14 @@ export function navalDoctrine(input: NavalDoctrineInput): NavalDoctrineResult {
     reason = choice
       ? `needs ${wantTransports} transport${wantTransports === 1 ? '' : 's'}, has ${input.ownTransports}`
       : `sealift wanted (${wantTransports}) but unaffordable`;
-  } else if (fishingRaid && (input.ownFishingRaiders ?? 0) < 1) {
+  } else if (fishingRaid && fishingRaiderChoice) {
     // Dedicated anti-fishing raid. Once the sealift exists, a dense enemy
     // fishing fleet gets ONE frigate-class hunter before more battle line: the
     // boats cannot fight back, and the raid keeps paying for itself. Owning one
     // raider satisfies the branch — a station is re-tasked to it, not given a
     // second hull to babysit.
-    const options = (input.warshipOptions ?? []).filter((s) => s.cost > 0 && isFishingRaiderHull(s.type));
-    const afford = (ship: AvailableShip): boolean =>
-      navalShipBudgetFor(ship, input.treasury, input.incomePerTurn, input.upkeepPerTurn, input.reservePerTurn) >= 1;
-    choice = pickFishingRaider(options, afford);
-    reason = choice
-      ? `fishing raid: ${fishingRaid.fisherBoats} enemy fisher boats in a ${FISHING_RAID_WINDOW}×${FISHING_RAID_WINDOW} area — building ${choice.type}`
-      : (options.length > 0
-        ? 'fishing raid wanted but no raider hull is affordable'
-        : 'fishing raid wanted but no frigate-class hull is available');
+    choice = fishingRaiderChoice;
+    reason = `fishing raid: ${fishingRaid.fisherBoats} enemy fisher boats in a ${FISHING_RAID_WINDOW}×${FISHING_RAID_WINDOW} area — building ${choice.type}`;
   } else if (input.ownWarships < wantWarships) {
     // Fleet composition, not "strongest affordable". Building the strongest hull
     // every time produced a fleet of one type: a civ that needed a scout got
@@ -721,8 +735,10 @@ export function navalDoctrine(input: NavalDoctrineInput): NavalDoctrineResult {
     reason = choice
       ? `fleet pressure ${pressure.toFixed(1)} × budget ${Math.max(budget, cheapBudget).toFixed(1)} = ${wantWarships} warships (mix: ${wantScouts} scout, ${mix.screens} screen, ${wantHeavies} heavy, ${wantRaiders} raider, ${wantCarriers} carrier) — short of ${short}`
       : `fleet wanted (${wantWarships}) but unaffordable (budget ${budget.toFixed(1)}, cheap ${cheapBudget.toFixed(1)})`;
+    if (fishingRaidGap) reason += `; ${fishingRaidGap}`;
   } else {
     reason = `satisfied: ${input.ownTransports}/${wantTransports} transports, ${input.ownWarships}/${wantWarships} warships`;
+    if (fishingRaidGap) reason += `; ${fishingRaidGap}`;
   }
   return {
     wantTransports,
