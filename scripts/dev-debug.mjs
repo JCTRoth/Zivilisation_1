@@ -21,6 +21,7 @@
  *   --help               show this help
  *
  * Environment:
+ *   PORT, WS_PORT, WEB_PORT   server, WebSocket and Vite ports (8787/8788/3000)
  *   PG_URL   when set, the server uses Postgres instead of the local SQLite
  *            file. Start one with `docker compose up -d postgres` and pass the
  *            localhost:5433 URL from .env (see scripts/dev-local.mjs).
@@ -34,13 +35,14 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const isWindows = process.platform === 'win32';
 const argv = process.argv.slice(2);
 
 const cfg = {
   inspect: true,
   inspectPort: '9229',
   logs: false,
-  webPort: '3000',
+  webPort: process.env.WEB_PORT || '3000',
   serverPort: process.env.PORT || '8787',
   wsPort: process.env.WS_PORT || '8788',
 };
@@ -69,7 +71,8 @@ Starts the authoritative server under the Node inspector and the Vite UI.
   --dry-run            print the plan without starting anything
   --help               show this help
 
-Environment: PG_URL (Postgres instead of the local SQLite file).
+Environment: PORT (8787), WS_PORT (8788), WEB_PORT (3000);
+             PG_URL (Postgres instead of the local SQLite file).
 `.trim();
 
 function fail(message) {
@@ -93,6 +96,16 @@ if (argv.includes('--help') || argv.includes('-h')) {
   console.log(USAGE);
   process.exit(0);
 }
+
+const booleanOptions = new Set(['--help', '-h', '--no-inspect', '--logs', '--dry-run']);
+const valueOptions = new Set(['--inspect-port', '--web-port', '--server-port', '--ws-port']);
+for (let i = 0; i < argv.length; i += 1) {
+  const arg = argv[i];
+  if (booleanOptions.has(arg)) continue;
+  if (valueOptions.has(arg)) { i += 1; continue; }
+  fail(`unknown option '${arg}' (try --help)`);
+}
+
 const dryRun = argv.includes('--dry-run');
 if (argv.includes('--no-inspect')) cfg.inspect = false;
 if (argv.includes('--logs')) cfg.logs = true;
@@ -102,7 +115,7 @@ readOption('--server-port', (v) => { cfg.serverPort = v; });
 readOption('--ws-port', (v) => { cfg.wsPort = v; });
 
 if (cfg.inspect) cfg.inspectPort = portValue(cfg.inspectPort, '--inspect-port');
-cfg.webPort = portValue(cfg.webPort, '--web-port');
+cfg.webPort = portValue(cfg.webPort, '--web-port/WEB_PORT');
 cfg.serverPort = portValue(cfg.serverPort, '--server-port/PORT');
 cfg.wsPort = portValue(cfg.wsPort, '--ws-port/WS_PORT');
 
@@ -111,23 +124,27 @@ if (cfg.inspect) serverArgs.push(`--inspect=${cfg.inspectPort}`);
 serverArgs.push('--import', 'tsx', 'packages/server/src/main.ts');
 
 const webArgs = ['run', 'dev', '--', '--port', cfg.webPort];
+const serverUrl = `http://localhost:${cfg.serverPort}`;
+const lobbyUrl = `http://localhost:${cfg.webPort}/?lobby=${serverUrl}`;
 
 const serverEnv = {
   PORT: cfg.serverPort,
   WS_PORT: cfg.wsPort,
   ...(cfg.logs ? { CIV_DEBUG_LOGS: '1' } : {}),
 };
+const webEnv = { VITE_GAME_SERVER: serverUrl };
 
 if (dryRun) {
   log('dry run — no processes will be started');
   log(`server: node ${serverArgs.join(' ')}  (PORT=${cfg.serverPort} WS_PORT=${cfg.wsPort}${cfg.logs ? ' CIV_DEBUG_LOGS=1' : ''})`);
-  log(`ui:     npm ${webArgs.join(' ')}`);
-  log(`URLs:   ui http://localhost:${cfg.webPort} · server http://localhost:${cfg.serverPort} · ws :${cfg.wsPort}`
+  log(`ui:     npm ${webArgs.join(' ')}  (VITE_GAME_SERVER=${serverUrl})`);
+  log(`lobby:  ${lobbyUrl}`);
+  log(`URLs:   ui http://localhost:${cfg.webPort} · server ${serverUrl} · ws :${cfg.wsPort}`
     + (cfg.inspect ? ` · inspector :${cfg.inspectPort}` : ''));
   process.exit(0);
 }
 
-const binExtension = process.platform === 'win32' ? '.cmd' : '';
+const binExtension = isWindows ? '.cmd' : '';
 for (const bin of ['tsx', 'vite']) {
   if (!existsSync(join(root, 'node_modules', '.bin', bin + binExtension))) {
     fail(`'${bin}' is not installed — run \`npm install\` in the repository root first.`);
@@ -180,13 +197,15 @@ async function shutdown(code = 0) {
 process.on('SIGINT', () => void shutdown(0));
 process.on('SIGTERM', () => void shutdown(0));
 
-const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+const npmCmd = isWindows ? 'npm.cmd' : 'npm';
 
 function start(name, command, commandArgs, extraEnv = {}) {
   const child = spawn(command, commandArgs, {
     cwd: root,
     env: { ...process.env, ...extraEnv },
     stdio: 'inherit',
+    // Windows cannot execute a .cmd shim directly; spawn it through cmd.exe.
+    shell: isWindows && command === npmCmd,
   });
   child.on('error', (error) => {
     console.error(`[dev:debug] failed to start ${name}: ${error.message}`);
@@ -217,9 +236,10 @@ async function waitForServer(timeoutMs = 30_000) {
 }
 
 start('server', process.execPath, serverArgs, serverEnv);
-start('web', npmCmd, webArgs);
+start('web', npmCmd, webArgs, webEnv);
 
 log(`ui          http://localhost:${cfg.webPort}`);
+log(`lobby       ${lobbyUrl}`);
 log(`server      http://localhost:${cfg.serverPort} (ws :${cfg.wsPort})`);
 if (cfg.inspect) {
   log(`inspector   ws://127.0.0.1:${cfg.inspectPort}`);

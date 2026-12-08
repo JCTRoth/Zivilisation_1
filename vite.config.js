@@ -68,6 +68,27 @@ function gameLogPlugin() {
   }
 }
 
+/**
+ * Dev-only runtime config. The deployed image generates `/config.js` from
+ * `packages/web/config.template.js`; in development this middleware serves it
+ * with the game-server URL from `VITE_GAME_SERVER`, so the dev launchers can
+ * point the UI at a custom port without editing a tracked file.
+ */
+function devRuntimeConfigPlugin() {
+  return {
+    name: 'dev-runtime-config',
+    configureServer(server) {
+      server.middlewares.use('/config.js', (req, res, next) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') return next()
+        const gameServer = process.env.VITE_GAME_SERVER ?? 'http://localhost:8787'
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8')
+        res.setHeader('Cache-Control', 'no-store')
+        res.end(`window.__CIV1_CONFIG__ = { gameServer: ${JSON.stringify(gameServer)} };\n`)
+      })
+    },
+  }
+}
+
 // https://vitejs.dev/config/
 export default defineConfig({
   // The app lives in the `web` workspace; shared/ and server/ are outside it.
@@ -77,6 +98,7 @@ export default defineConfig({
   plugins: [
     react(),
     gameLogPlugin(),
+    devRuntimeConfigPlugin(),
     // Generates `sw.js` (and knows the precache manifest) for the offline
     // PWA. Build-only — the dev server is untouched.
     pwaPlugin({

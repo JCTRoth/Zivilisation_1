@@ -35,6 +35,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const isWindows = process.platform === 'win32';
 const envPath = join(root, '.env');
 const examplePath = join(root, '.env.example');
 const args = process.argv.slice(2);
@@ -180,8 +181,9 @@ if (dryRun) {
   log(`1. docker compose up -d postgres  (credentials from ${existsSync(envPath) ? '.env' : '.env.example'})`);
   log('2. wait for pg_isready on localhost:5433');
   log(`3. npm run dev:server  with PG_URL=postgres://${cfg.user}:${mask(cfg.password)}@localhost:${cfg.pgPort}/${cfg.db}`);
-  log(`4. npm run dev -- --port ${cfg.webPort}`);
+  log(`4. npm run dev -- --port ${cfg.webPort}  (VITE_GAME_SERVER=http://localhost:${cfg.serverPort})`);
   log(`URLs: web http://localhost:${cfg.webPort} · server http://localhost:${cfg.serverPort} · ws :${cfg.wsPort} · postgres localhost:${cfg.pgPort}`);
+  log(`lobby: http://localhost:${cfg.webPort}/?lobby=http://localhost:${cfg.serverPort}`);
   process.exit(0);
 }
 
@@ -189,7 +191,7 @@ if (createdEnv) {
   log(`created .env from .env.example — edit it to change local credentials`);
 }
 
-const binExtension = process.platform === 'win32' ? '.cmd' : '';
+const binExtension = isWindows ? '.cmd' : '';
 for (const bin of ['tsx', 'vite']) {
   if (!existsSync(join(root, 'node_modules', '.bin', bin + binExtension))) {
     fail(`'${bin}' is not installed — run \`npm install\` in the repository root first.`);
@@ -243,13 +245,15 @@ async function shutdown(code = 0) {
 process.on('SIGINT', () => void shutdown(0));
 process.on('SIGTERM', () => void shutdown(0));
 
-const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+const npmCmd = isWindows ? 'npm.cmd' : 'npm';
 
 function start(name, commandArgs, extraEnv) {
   const child = spawn(npmCmd, commandArgs, {
     cwd: root,
     env: { ...process.env, ...extraEnv },
     stdio: 'inherit',
+    // Windows cannot execute a .cmd shim directly; spawn it through cmd.exe.
+    shell: isWindows,
   });
   child.on('error', (error) => {
     console.error(`[dev:local] failed to start ${name}: ${error.message}`);
@@ -273,12 +277,13 @@ start('server', ['run', 'dev:server'], {
 
 const webArgs = ['run', 'dev'];
 if (cfg.webPort !== '3000') webArgs.push('--', '--port', cfg.webPort);
-start('web', webArgs, {});
+const serverUrl = `http://localhost:${cfg.serverPort}`;
+start('web', webArgs, { VITE_GAME_SERVER: serverUrl });
 
 log(`web       http://localhost:${cfg.webPort}`);
-log(`server    http://localhost:${cfg.serverPort} (ws :${cfg.wsPort})`);
+log(`server    ${serverUrl} (ws :${cfg.wsPort})`);
 log(`postgres  localhost:${cfg.pgPort} (credentials from .env)`);
-log(`lobby     http://localhost:${cfg.webPort}/?lobby`);
+log(`lobby     http://localhost:${cfg.webPort}/?lobby=${serverUrl}`);
 log('Ctrl-C stops the app; Postgres keeps running (use --stop-postgres to stop it too).');
 
 if (await waitForServer()) {

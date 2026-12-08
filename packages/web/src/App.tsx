@@ -34,6 +34,7 @@ import { GameUtils } from "./utils/GameUtils";
 import { DomUtils } from "./utils/DomUtils";
 import { enrichMapForExport } from "./utils/MapExportUtils";
 import { sendCommand } from "./session";
+import { defaultGameServer } from "./lobbyApi";
 import { preloadAllUnitIcons } from "./utils/UnitIconLoader";
 import { centerCameraOnTile, getGameViewport, clampZoom } from "./utils/CameraUtils";
 import { preloadMusic, setMusicState } from "./utils/Music";
@@ -491,7 +492,7 @@ function App() {
     // wizard, not as a step of it (the wizard's own "Play online" choice
     // renders the same room table inside step two).
     if (params.has('lobby')) {
-      setLobbyServer(params.get('lobby') || 'http://localhost:8787');
+      setLobbyServer(params.get('lobby') || defaultGameServer());
       window.history.replaceState(null, "", window.location.pathname);
       return;
     }

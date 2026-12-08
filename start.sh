@@ -93,8 +93,9 @@ fi
 
 if (( run_ui )); then
   echo "[start.sh] ui        http://localhost:$WEB_PORT"
-  node_modules/.bin/vite --port "$WEB_PORT" &
+  VITE_GAME_SERVER="http://localhost:$PORT" node_modules/.bin/vite --port "$WEB_PORT" &
   pids+=("$!")
+  echo "[start.sh] lobby     http://localhost:$WEB_PORT/?lobby=http://localhost:$PORT"
 fi
 
 echo "[start.sh] Ctrl-C stops both processes."

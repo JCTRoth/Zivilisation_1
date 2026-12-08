@@ -76,7 +76,7 @@ Long-term engine/game:
   IP geolocation was never implemented.
 
 Gameplay:
-* Add new units for land transportation of units (see item 8).
+* Add new units for land transportation of units (see item 7).
 
 AI strategy:
 * Water-rich map systemic scouting is only half there: scout hulls exist for

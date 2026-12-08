@@ -44,8 +44,8 @@ which additionally runs Postgres in Docker; see <<local-dev>>.
 |===
 |Tool |Why / notes
 
-|Node.js ≥ 18
-|`package.json` declares `"node": ">=18.0.0"`. Node 20 LTS is what CI and the container images use. `node --version` to check.
+|Node.js 20.19+ (or 22.12+)
+|`package.json` declares Node `^20.19.0` or `>=22.12.0` (Vite 7 and the launchers' `node --import`). Node 22 is what CI uses; the container images use Node 20. `node --version` to check.
 
 |npm ≥ 9
 |The workspace (`packages/*`) is installed with one lockfile at the root.
